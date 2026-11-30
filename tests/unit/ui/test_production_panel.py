@@ -324,7 +324,8 @@ def test_retry_failed_repeats_only_the_failed_slots_together(panel, qtbot, monke
     qtbot.waitUntil(retry.isHidden, timeout=5_000)
     assert "SLOT 2, 4" in asked[0]
     assert controller.batch.state is BatchState.STOCK_READBACK_VERIFIED
-    assert widget.primary_button.text() == "RUN RF TEST" and widget.primary_button.isEnabled()
+    # The panel refreshes on the Qt event loop after the retry finishes.
+    qtbot.waitUntil(lambda: widget.primary_button.text() == "RUN RF TEST" and widget.primary_button.isEnabled(), timeout=5_000)
 
 
 @pytest.mark.unit

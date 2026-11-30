@@ -276,14 +276,25 @@ def test_a_pricol_mac_held_by_another_slot_is_refused(session_factory):
 # --- D: MPCLI failure in the station log ----------------------------------------
 
 @pytest.mark.integration
-def test_failed_programming_logs_exit_code_and_output(session_factory, caplog):
+def test_failed_programming_logs_exit_code_and_output(session_factory):
     bench = Bench("stock_program:2")
     controller = make(session_factory, bench)
     controller.start_batch(occupied=(1, 2), ports=ports(1, 2), mode=ProgrammingMode.STOCK_ONLY)
-    with caplog.at_level(logging.WARNING, logger="stationapp.services.production"):
+    # Own handler on the logger itself: other tests' logging setup may
+    # stop "stationapp" records reaching the root (and caplog).
+    log = logging.getLogger("stationapp.services.production")
+    handler = _Lines()
+    handler.setLevel(logging.WARNING)
+    previous = log.level
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    try:
         run_until(controller, BatchState.STOCK_READBACK_VERIFIED)
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(previous)
 
-    failures = [record.getMessage() for record in caplog.records if "MPCLI Stock programming" in record.getMessage()]
+    failures = [line for line in handler.lines if "MPCLI Stock programming" in line]
     assert len(failures) == 1
     assert "FAIL | slot=2 retry=0 exit_code=1 process=COMPLETED" in failures[0]
     assert "    | " in failures[0]                       # MPCLI output (or its absence) follows

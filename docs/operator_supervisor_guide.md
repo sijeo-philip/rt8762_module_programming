@@ -547,7 +547,7 @@ The station runs every step **once** on each module. When modules fail a step, o
 3. Modules that pass join the others at the step they are waiting for. If some fail again, the button comes back with the new count: you may retry as many times as you need.
 4. Carry on with the main button as usual.
 
-**RF test retries go to the Golden Rig one slot at a time.** RETRY FAILED queues the failed slots and sends them one after another, never while the tray's RF test or another retry is talking to the rig, so requests cannot clash. A Supervisor's rig check pressed during an RF test answers *RF test is running* instead of connecting; press it again afterwards.
+**RF test retries go to the Golden Rig together, in one request.** RETRY FAILED sends every slot that failed the RF test in a single rig request, like the tray's own RF test, so retrying six slots takes about as long as retrying one. It never runs while the tray's RF test is talking to the rig, so requests cannot clash. If the rig cannot be reached, every one of those slots stays as it was, ready for RETRY FAILED again. A Supervisor's rig check pressed during an RF test answers *RF test is running* instead of connecting; press it again afterwards.
 
 A retried module keeps its MAC address (a NOT DETECTED slot gets an address again). Every retry is recorded with the slot and the step. When **every** module failed the same step there is nothing waiting, so RETRY FAILED is not offered: use **RESTART TRAY**.
 

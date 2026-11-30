@@ -453,7 +453,7 @@ class Batch:
 
         supplied_slots = [record.slot_number for record in records]
         if (len(supplied_slots) != len(set(supplied_slots)) or set(supplied_slots) != expected_slots):
-            raise InvalidBatchTransition("Pricol reservation slots must match RF-confirmed slots {sorted(expected_slots)}")
+            raise InvalidBatchTransition(f"Pricol reservation slots must match RF-confirmed slots {sorted(expected_slots)}")
 
         addresses = [record.address for record in records]
         if len(addresses) != len(set(addresses)):
@@ -961,14 +961,31 @@ class Batch:
         joins the Pricol step with the rest of the tray."""
         if self.state not in _WAIT_AFTER_RF:
             raise InvalidBatchTransition("The tray is not waiting for Pricol programming")
+        holder = self._pricol_holder(record.address, other_than=slot_number)
+        if holder is not None:
+            raise DuplicateMacAddress(f"Pricol MAC {record.address} is already held by slot {holder}")
         self._get_slot(slot_number).assign_pricol_mac(record)
         self.carried_pricol_macs.pop(slot_number, None)
         self._forget_released(record)
+
+    def _pricol_holder(self, address, *, other_than: int) -> int | None:
+        """Another slot holding this Pricol MAC (assigned or carried)."""
+        for slot in self.ordered_slots:
+            if slot.number != other_than and slot.pricol_mac_record is not None and slot.pricol_mac_record.address == address:
+                return slot.number
+        for number, record in self.carried_pricol_macs.items():
+            if number != other_than and record.address == address:
+                return number
+        return None
 
     def release_retry_mac(self, record: AllocatedMac) -> None:
         """A MAC reserved for a retry that did not need it (never written)."""
         record.release_unused()
         self.released_macs.append(record)
+
+    def forget_released(self, record: AllocatedMac) -> None:
+        """record was reserved again: drop any released copy of its address."""
+        self._forget_released(record)
 
     def _forget_released(self, record: AllocatedMac) -> None:
         # The same address may be reserved again; the released copy must

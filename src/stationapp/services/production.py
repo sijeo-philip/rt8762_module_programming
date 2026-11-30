@@ -86,6 +86,13 @@ _RETRY_STAGE = {
     RetryStep.PRICOL_DFU: STAGE_PRICOL_DFU,
 }
 
+# Job number (never a slot) of the one worker that runs every RF retry
+# together in a single Golden Rig request.
+_RF_GROUP = 0
+
+# MPCLI output lines written to the log when a programming run fails.
+_FAILURE_TAIL_LINES = 25
+
 
 class ProductionError(Exception):
     """A production command was refused; the message is operator-facing."""
@@ -819,15 +826,24 @@ class ProductionController:
         for number, (step, count) in plan.items():
             logger.info("Slot retry | batch_id=%s slot=%s step=%s retry=%d", batch.batch_id, number, step.value, count)
 
+        # Every RF retry goes to the Golden Rig in ONE request (as the
+        # tray's RF test does); one rig request per slot queued at the rig
+        # lock and timed out ("Golden Rig is busy") with many slots.
+        rf_slots = {number: count for number, (step, count) in plan.items() if step is RetryStep.STOCK_RF}
+        jobs = tuple(number for number in plan if number not in rf_slots) + ((_RF_GROUP,) if rf_slots else ())
+
         def run(number: int) -> None:
+            if number == _RF_GROUP:
+                self._retry_rf(batch, rf_slots, token)
+                return
             step, count = plan[number]
             self._run_slot_retry(batch, number, step, count, token)
 
         try:
             # One worker per slot, as in the automatic steps; MPCLI's own
-            # limit (MPCLI_MAX_PARALLEL) and the rig lock pace them.
+            # limit (MPCLI_MAX_PARALLEL) paces the programming runs.
             with self._timing.tray_process(batch.batch_id, timing.RETRY, slots):
-                self._parallel(slots, run)
+                self._parallel(jobs, run)
         except ProductionError as exc:
             self._fail(str(exc))
             raise
@@ -850,22 +866,23 @@ class ProductionController:
             self._notify()
         return slots
 
+    def _retry_event(self, batch: Batch, number: int, step: RetryStep, count: int) -> ManufacturingEvent:
+        """STAGE_RETRY event of one slot (caller holds the lock)."""
+        slot = batch.slots[number]
+        previous = batch.not_detected_slots.get(number) or slot.hold_reason or (
+            "functional test failed" if slot.state is DeviceState.FUNCTIONAL_TEST_FAILED else None
+        )
+        if step is RetryStep.PRICOL_APP and slot.functional.pricol_app_passed is False:
+            previous = "PRICOLAPP failed"
+        if step is RetryStep.PRICOL_DFU and slot.functional.pricol_dfu_passed is False:
+            previous = "PRICOLDFU failed"
+        return self._event(batch, EventType.STAGE_RETRY, slot=number, stage=_RETRY_STAGE[step], attempt=count, manual=True, message=previous)
+
     def _run_slot_retry(self, batch: Batch, number: int, step: RetryStep, count: int, token: CancellationToken | None) -> None:
         prefix = f"Retry {count}: "
         with self._lock:
             slot = batch.slots[number]
-            previous = batch.not_detected_slots.get(number) or slot.hold_reason or (
-                "functional test failed" if slot.state is DeviceState.FUNCTIONAL_TEST_FAILED else None
-            )
-            if step is RetryStep.PRICOL_APP and slot.functional.pricol_app_passed is False:
-                previous = "PRICOLAPP failed"
-            if step is RetryStep.PRICOL_DFU and slot.functional.pricol_dfu_passed is False:
-                previous = "PRICOLDFU failed"
-            retry_event = self._event(batch, EventType.STAGE_RETRY, slot=number, stage=_RETRY_STAGE[step], attempt=count, manual=True, message=previous)
-
-        if step is RetryStep.STOCK_RF:
-            self._retry_rf(batch, number, prefix, retry_event, count, token)
-            return
+            retry_event = self._retry_event(batch, number, step, count)
 
         stock = step is RetryStep.STOCK
         with self._lock:
@@ -930,60 +947,93 @@ class ProductionController:
             if not done:
                 self._abandon_retry(batch, number)
 
-    def _retry_rf(self, batch: Batch, number: int, prefix: str, retry_event: ManufacturingEvent, count: int, token: CancellationToken | None) -> None:
-        """Golden Rig RF test of one slot. With Pricol to follow, its Pricol
-        MAC is secured first, so a pass always joins the Pricol step. The
-        slot keeps its earlier result until the rig has given a valid new
-        one: a rig that cannot test leaves it as it was, ready to retry."""
+    def _retry_rf(self, batch: Batch, counts: Mapping[int, int], token: CancellationToken | None) -> None:
+        """Golden Rig RF test of every slot being retried, in ONE rig
+        request (counts: slot -> retry number). With Pricol to follow,
+        each slot's Pricol MAC is secured first, so a pass always joins
+        the Pricol step. Every slot keeps its earlier result until the rig
+        has given a valid new one: a rig that cannot test leaves them as
+        they were, ready to retry."""
+        numbers = tuple(sorted(counts))
         with self._lock:
-            pricol_record = None
-            if batch.requires_pricol and number not in batch.carried_pricol_macs:
-                pricol_record = self._reserve_one(batch, MacPurpose.PRICOL_PRODUCTION, number)
-            slot = batch.slots[number]
-            target = GoldenRigTarget(slot_number=number, expected_mac=slot.stock_mac)
-            self._activity[number] = SlotActivity(prefix + "Golden Rig RF test")
-            self._store.save(batch, [retry_event])
+            needed = tuple(
+                number for number in numbers
+                if batch.requires_pricol and number not in batch.carried_pricol_macs
+            )
+            reserved = self._reserve(batch, MacPurpose.PRICOL_PRODUCTION, needed) if needed else ()
+            pricol_records = {record.slot_number: record for record in reserved}
+            targets = tuple(GoldenRigTarget(slot_number=number, expected_mac=batch.slots[number].stock_mac) for number in numbers)
+            for number in numbers:
+                self._activity[number] = SlotActivity(f"Retry {counts[number]}: Golden Rig RF test")
+            self._store.save(batch, [self._retry_event(batch, number, RetryStep.STOCK_RF, counts[number]) for number in numbers])
 
         self._notify()
-
-        def release_unused() -> None:
-            if pricol_record is not None:
-                batch.release_retry_mac(pricol_record)
+        together = len(numbers) > 1
+        label = ", ".join(map(str, numbers))
 
         started = self._timing.now()
         try:
-            report = self._run_rf(batch, (target,), token, purpose=f"RF retry of slot {number}")
+            report = self._run_rf(batch, targets, token, purpose=f"RF retry of slot{'s' if together else ''} {label}")
             with self._lock:
-                result = self._rf_processor.validate_retry(batch, report, number)
+                results = self._rf_processor.validate_retries(batch, report, numbers)
         except Exception as exc:
-            self._timing.slot(batch.batch_id, timing.RF_TEST, number, self._timing.now() - started, "RIG ERROR", retry=count)
-            logger.exception("Golden Rig RF retry could not run | batch_id=%s slot=%s", batch.batch_id, number)
+            took = self._timing.now() - started
+            for number in numbers:
+                self._timing.slot(batch.batch_id, timing.RF_TEST, number, took, "RIG ERROR", retry=counts[number])
+            logger.exception("Golden Rig RF retry could not run | batch_id=%s slots=%s", batch.batch_id, list(numbers))
             with self._lock:
-                release_unused()
+                for record in pricol_records.values():
+                    batch.release_retry_mac(record)
                 self._store.save(batch)
-            raise ProductionError(f"Golden Rig RF test of slot {number} could not run: {exc}. Check the rig, then press RETRY FAILED again.") from exc
+            raise ProductionError(
+                f"Golden Rig RF test of slot{'s' if together else ''} {label} could not run: {exc}. "
+                "Check the rig, then press RETRY FAILED again."
+            ) from exc
 
         with self._lock:
-            batch.reopen_for_retry(number, RetryStep.STOCK_RF)
-            slot.record_golden_rf_evidence(result)
-            events = self._rf_events(batch, report, result, attempt=count + 1, manual_retry=True)
-            if slot.state is DeviceState.STOCK_RF_CONFIRMED and batch.requires_pricol:
-                carried = batch.carried_pricol_macs.get(number)
-                record = carried or pricol_record
-                assert record is not None
-                batch.assign_retry_pricol_mac(number, record)
-                events.append(self._event(batch, EventType.PRICOL_MAC_RESERVED, slot=number, mac=str(record.address), allocation_id=record.allocation_id, reused=carried is not None))
-            else:
-                release_unused()
+            took = self._timing.now() - started
+            events: list[ManufacturingEvent] = []
+            for number in numbers:
+                result = results[number]
+                slot = batch.reopen_for_retry(number, RetryStep.STOCK_RF)
+                slot.record_golden_rf_evidence(result)
+                # Read before the Pricol MAC is assigned: that moves the
+                # slot on from STOCK_RF_CONFIRMED.
+                passed = slot.state is DeviceState.STOCK_RF_CONFIRMED
+                events.extend(self._rf_events(batch, report, result, attempt=counts[number] + 1, manual_retry=True))
+                pricol_record = pricol_records.get(number)
+                if passed and batch.requires_pricol:
+                    carried = batch.carried_pricol_macs.get(number)
+                    record = carried or pricol_record
+                    assert record is not None
+                    batch.assign_retry_pricol_mac(number, record)
+                    events.append(self._event(batch, EventType.PRICOL_MAC_RESERVED, slot=number, mac=str(record.address), allocation_id=record.allocation_id, reused=carried is not None))
+                elif pricol_record is not None:
+                    batch.release_retry_mac(pricol_record)
+                outcome = ("PASS" if passed else "FAIL") + (" (tested together)" if together else "")
+                self._timing.slot(batch.batch_id, timing.RF_TEST, number, took, outcome, retry=counts[number])
             self._store.save(batch, events)
-            self._timing.slot(batch.batch_id, timing.RF_TEST, number, self._timing.now() - started, "PASS" if slot.state is DeviceState.STOCK_RF_CONFIRMED else "FAIL", retry=count)
 
-    def _reserve_one(self, batch: Batch, purpose: MacPurpose, number: int) -> AllocatedMac:
+    def _reserve(self, batch: Batch, purpose: MacPurpose, numbers: tuple[int, ...]) -> tuple[AllocatedMac, ...]:
+        """Reserve one MAC per slot (caller holds the lock).
+
+        A reserved address may be one this batch released earlier (a
+        retry that did not need it). That released copy is dropped from
+        the batch at once: saved later it would write the address back to
+        AVAILABLE while a slot holds it, and the next reservation could
+        hand the same MAC to a second slot."""
         try:
-            (record,) = self._store.reserve_macs(batch, purpose, (number,))
+            records = self._store.reserve_macs(batch, purpose, numbers)
         except Exception as exc:
             kind = "Stock" if purpose is MacPurpose.STOCK_RF_TEST else "Pricol"
-            raise ProductionError(f"No {kind} MAC for slot {number}: {exc}. Check the MAC blocks (Station status), then retry.") from exc
+            slots = ", ".join(map(str, numbers))
+            raise ProductionError(f"No {kind} MAC for slot(s) {slots}: {exc}. Check the MAC blocks (Station status), then retry.") from exc
+        for record in records:
+            batch.forget_released(record)
+        return records
+
+    def _reserve_one(self, batch: Batch, purpose: MacPurpose, number: int) -> AllocatedMac:
+        (record,) = self._reserve(batch, purpose, (number,))
         return record
 
     def _abandon_retry(self, batch: Batch, number: int, reason: str | None = None) -> None:
@@ -1189,11 +1239,16 @@ class ProductionController:
         try:
             program = programmer.program_stock if stock else programmer.program_pricol
             result = program(target, cancellation_token=token, on_phase=on_phase)
-            outcome = "PASS" if result.programming.succeeded else ("NOT DETECTED" if result.programming.module_not_detected else "FAIL")
-            return result.programming.succeeded, result.programming.module_not_detected, {
-                "outcome": result.programming.outcome.value,
-                "message": result.programming.message,
-                "duration_seconds": round(result.programming.process.duration_seconds, 3),
+            programming = result.programming
+            outcome = "PASS" if programming.succeeded else ("NOT DETECTED" if programming.module_not_detected else "FAIL")
+            if not programming.succeeded:
+                _log_programming_failure(number, "Stock" if stock else "Pricol", outcome, programming, retry)
+            return programming.succeeded, programming.module_not_detected, {
+                "outcome": programming.outcome.value,
+                "message": programming.message,
+                "exit_code": programming.process.return_code,
+                "process_outcome": programming.process.outcome.value,
+                "duration_seconds": round(programming.process.duration_seconds, 3),
             }
         except Exception as exc:  # noqa: BLE001 - per-slot isolation
             logger.exception("Programming raised | slot=%s", number)
@@ -1385,8 +1440,19 @@ class ProductionController:
                     raise ProductionError(
                         f"Pricol MAC reservation failed: {exc}. Wait until the box has issued a Pricol block (Station status), then press RETRY."
                     ) from exc
+                for record in records:
+                    batch.forget_released(record)
 
-            batch.accept_pricol_reservations(carried + records)
+            try:
+                batch.accept_pricol_reservations(carried + records)
+            except Exception:
+                # Hand the new reservations back: left RESERVED for this
+                # batch, every later RETRY would fail on the database's
+                # one-MAC-per-slot rule.
+                for record in records:
+                    batch.release_retry_mac(record)
+                self._store.save(batch)
+                raise
             self._store.save(batch, [
                 self._event(batch, EventType.PRICOL_MAC_RESERVED, slot=record.slot_number, mac=str(record.address), allocation_id=record.allocation_id, reused=record in carried)
                 for record in carried + records
@@ -1602,6 +1668,26 @@ class ProductionController:
             for number, disposition in batch.dispositions.items()
             if disposition is not SlotDisposition.EMPTY
         ]
+
+
+def _log_programming_failure(number: int, stage: str, outcome: str, programming: Any, retry: int) -> None:
+    """Why an MPCLI run failed, in the station log: exit code, the
+    parser's reason and the last lines MPCLI printed (stdout + stderr)."""
+    process = programming.process
+    lines = [line.rstrip() for line in f"{process.stdout or ''}\n{process.stderr or ''}".splitlines() if line.strip()]
+    tail = lines[-_FAILURE_TAIL_LINES:]
+    logger.warning(
+        "MPCLI %s programming %s | slot=%s retry=%d exit_code=%s process=%s duration=%.1fs reason=%s\n%s",
+        stage,
+        outcome,
+        number,
+        retry,
+        process.return_code,
+        process.outcome.value,
+        process.duration_seconds,
+        programming.message,
+        "\n".join(f"    | {line}" for line in tail) if tail else "    | (no MPCLI output)",
+    )
 
 
 def _same_mac(reported: Any, expected: MacAddress) -> bool:

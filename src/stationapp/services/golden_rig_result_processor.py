@@ -73,9 +73,13 @@ class GoldenRigResultProcessor:
             batch.begin_qr_scanning_without_survivors()
 
     def validate_retry(self, batch: Batch, report: GoldenRigTestReport, slot_number: int):
-        """Validate the RF report of one slot tested again on its own
-        (manual retry) and return its result; nothing is changed, so a
-        report that cannot be trusted leaves the slot as it was."""
+        """validate_retries for one slot: its result."""
+        return self.validate_retries(batch, report, (slot_number,))[slot_number]
+
+    def validate_retries(self, batch: Batch, report: GoldenRigTestReport, slot_numbers: tuple[int, ...]) -> dict:
+        """Validate the RF report of the slots tested again together
+        (manual retry) and return slot -> result; nothing is changed, so a
+        report that cannot be trusted leaves every slot as it was."""
         request = report.request
         response = report.response
 
@@ -84,13 +88,17 @@ class GoldenRigResultProcessor:
 
         response.validate_against(request)
 
-        slot = batch.slots[slot_number]
-        if tuple(target.slot_number for target in request.targets) != (slot_number,) or request.targets[0].expected_mac != slot.stock_mac:
-            raise GoldenRigProtocolError(f"RF retry targets do not match slot {slot_number}")
+        requested = {target.slot_number: target.expected_mac for target in request.targets}
+        expected = {number: batch.slots[number].stock_mac for number in slot_numbers}
+        if len(request.targets) != len(requested) or requested != expected:
+            listed = ", ".join(map(str, sorted(slot_numbers)))
+            raise GoldenRigProtocolError(f"RF retry targets do not match slot(s) {listed}")
 
         self._validate_results(response.results)
-        (result,) = response.results
-        return result
+        results = {result.slot_number: result for result in response.results}
+        if set(results) != set(slot_numbers) or len(results) != len(response.results):
+            raise GoldenRigProtocolError("RF retry results do not match the slots tested")
+        return results
 
     @staticmethod
     def _validate_results(results) -> None:

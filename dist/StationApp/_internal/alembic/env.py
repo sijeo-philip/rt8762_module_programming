@@ -19,7 +19,8 @@ config = context.config
 
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # Keep loggers created before the migration (e.g. stationapp.*) working.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 
 settings = get_settings()

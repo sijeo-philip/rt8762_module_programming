@@ -153,17 +153,37 @@ class HostResolver:
         self._system = system
         self._mdns = mdns
         self._mdns_timeout = mdns_timeout
+        # Last addresses that resolved for each name. WiFi often drops a
+        # multicast (mDNS) answer while the rig itself is still reachable;
+        # TLS still verifies the name and pinned certificate, so falling
+        # back to the last known address cannot reach the wrong rig.
+        self._last_known: dict[str, list[str]] = {}
 
     def resolve(self, host: str, port: int) -> list[str]:
         """IP addresses to try for host, best first."""
         return self.lookup(host, port)[0]
 
     def lookup(self, host: str, port: int) -> tuple[list[str], str]:
-        """(addresses, how they were found): 'IP address', 'system resolver' or 'mDNS'."""
+        """(addresses, how they were found): 'IP address', 'system resolver',
+        'mDNS' or 'last known address'."""
         try:
             return [str(ipaddress.ip_address(host.strip("[]")))], "IP address"
         except ValueError:
             pass
+
+        key = host.lower()
+        try:
+            addresses, how = self._lookup_name(host, port)
+        except HostResolutionError:
+            known = self._last_known.get(key)
+            if not known:
+                raise
+            logger.warning("Cannot resolve %s now; using its last known address %s", host, ", ".join(known))
+            return list(known), "last known address"
+        self._last_known[key] = list(addresses)
+        return addresses, how
+
+    def _lookup_name(self, host: str, port: int) -> tuple[list[str], str]:
 
         system_error: Exception | None = None
         try:

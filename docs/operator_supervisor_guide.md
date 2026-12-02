@@ -197,7 +197,8 @@ There is nothing to do on the rig itself in normal production.
 
 - **Keep the rig powered on and connected** to the network whenever any station is producing.
 - **Do not rename the rig PC, replace its certificate, or change its port.** Each of these stops every station from using it until a Supervisor re-approves it.
-- **If stations show a Golden Rig error**, check that the rig PC is on and its network cable is connected. Restarting the rig PC is safe: the service starts again by itself, and if the rig is bound by name, a new IP does not matter.
+- **Short network drops (e.g. WiFi) recover by themselves.** The station tries the rig connection again before reporting an error, uses the rig's last known address if its name does not answer for a moment, and, while it shows **STATION NOT READY**, checks again every 10 seconds. There is no need to log out and in again.
+- **If stations keep showing a Golden Rig error**, check that the rig PC is on and its network cable or WiFi is connected. Restarting the rig PC is safe: the service starts again by itself, and if the rig is bound by name, a new IP does not matter.
 - **To check that the rig answers** without testing a module: a Supervisor uses *Request identity* on any station (see [C8](#c8-golden-rig--after-the-first-time-supervisor)).
 
 ## B3. Changes to the rig that need re-approval
@@ -447,7 +448,7 @@ The Operator screen shows a large coloured **headline**, an **instruction** unde
 2. If the headline says **ENTER BATCH CODE**, enter the starting Batch Code the Supervisor gave you ([Batch Code](#batch-code) below). This is needed once per session.
 3. If the headline says **CHECK STATION**, press **Check station / fetch MAC blocks**. The station checks the jig, the Golden Rig, the Box and the MAC addresses.
    - **JIG READY - LOAD MODULES** (blue): continue.
-   - **JIG NOT READY** or **STATION NOT READY** (red): call the Supervisor. The reason is shown in brackets.
+   - **JIG NOT READY** or **STATION NOT READY** (red): the reason is shown in brackets. The station re-checks every 10 seconds by itself, so a short Golden Rig or network drop clears without logging out. If it stays red, call the Supervisor.
 4. **Load modules** into the jig. You can load only some slots: empty slots are simply skipped. A batch does not have to be a full jig.
    - If a slot you tapped has no module, or the module is not seated or not in boot mode, the station cannot detect it (MPCLI **ERR 6**). That slot shows **NOT DETECTED - skipped**: it gets **no MAC address**, no tests, and **no QR scan**, and the MAC goes back for the next batch. The other slots carry on. If a module *is* there, re-seat it and press **RETRY FAILED** while the others wait ([Retry a failed slot](#retry-a-failed-slot)).
    - If no slot has a detectable module, the batch ends as **BATCH ABORTED** without using any MAC. Check the modules, then press **PREPARE NEXT BATCH**.

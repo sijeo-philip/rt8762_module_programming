@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import math
 import socket
 import ssl
@@ -30,6 +31,9 @@ from stationapp.infrastructure.golden_rig.transport import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 class GoldenRigAuthenticationError(GoldenRigTransportError):
     """Rig identity or certificate verification failed."""
 
@@ -46,8 +50,14 @@ class SecureGoldenRigTransport:
     # Resolves IP / DNS / mDNS (.local) names; the certificate is still
     # verified against binding.host (the name), not the resolved IP.
     resolver: HostResolver = DEFAULT_RESOLVER
+    # A WiFi rig can miss a connection attempt; retrying is safe because
+    # nothing has been sent yet (the RF request goes only after TLS).
+    connect_attempts: int = 3
+    retry_pause: float = 1.0
 
     def __post_init__(self) -> None:
+        if self.connect_attempts < 1:
+            raise ValueError("connect_attempts must be at least 1")
         for value in (
             self.connect_timeout,
             self.io_timeout,
@@ -68,12 +78,7 @@ class SecureGoldenRigTransport:
         context.minimum_version = ssl.TLSVersion.TLSv1_2
 
         try:
-            with self.resolver.connect(self.binding.host, self.binding.port,
-                timeout=min(
-                    self.connect_timeout,
-                    self._remaining(deadline),
-                ),
-            ) as raw_socket:
+            with self._connect(cancel_event, deadline) as raw_socket:
 
                 raw_socket.settimeout(
                     min(
@@ -108,6 +113,25 @@ class SecureGoldenRigTransport:
 
         except OSError as exc:
             raise GoldenRigConnectionError("Golden Rig connection failed") from exc
+
+    def _connect(self, cancel_event: threading.Event | None, deadline: float) -> socket.socket:
+        """TCP connection to the rig, retried while the deadline allows."""
+        for attempt in range(1, self.connect_attempts + 1):
+            self._check(cancel_event, deadline)
+            try:
+                return self.resolver.connect(self.binding.host, self.binding.port, timeout=min(self.connect_timeout, self._remaining(deadline)))
+            except OSError as exc:      # includes HostResolutionError and socket.timeout
+                if attempt == self.connect_attempts or self._remaining(deadline) <= self.retry_pause:
+                    raise
+                logger.warning("Golden Rig connection attempt %d/%d failed (%s); retrying", attempt, self.connect_attempts, exc)
+                self._pause(cancel_event, deadline)
+        raise AssertionError("unreachable")
+
+    def _pause(self, cancel_event: threading.Event | None, deadline: float) -> None:
+        end = time.monotonic() + self.retry_pause
+        while (left := end - time.monotonic()) > 0:
+            self._check(cancel_event, deadline)
+            time.sleep(min(self.poll_interval, left))
 
     def _verify_certificate(self,connection: ssl.SSLSocket) -> None:
         certificate = connection.getpeercert(binary_form=True)

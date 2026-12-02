@@ -56,6 +56,8 @@ ADVANCE_OPERATION = "production-advance"
 RETRY_OPERATION = "production-slot-retry"
 PRODUCTION_OPERATIONS = (ADVANCE_OPERATION, RETRY_OPERATION)
 READINESS_OPERATION = "station-readiness"
+# Interval of the automatic READY re-check while the station is NOT READY.
+AUTO_RECHECK_MS = 10_000
 
 BLUE = "#1d4ed8"
 GREEN = "#166534"
@@ -178,7 +180,7 @@ class ProductionPanel(QWidget):
     _batch_code_changed = pyqtSignal()
     _batch_code_completed = pyqtSignal(str)
 
-    def __init__(self, *, controller: ProductionController, readiness: StationReadinessService, operations: OperationManager, jig_grid: JigSlotGrid, station_id: str, default_stock_firmware: Path | None = None, default_pricol_firmware: Path | None = None, simulation: bool = False, access: StationAccessService | None = None, settings_service=None, scan_debounce_ms: int = 2000, batch_codes=None, batch_lists=None, parent: QWidget | None = None) -> None:
+    def __init__(self, *, controller: ProductionController, readiness: StationReadinessService, operations: OperationManager, jig_grid: JigSlotGrid, station_id: str, default_stock_firmware: Path | None = None, default_pricol_firmware: Path | None = None, simulation: bool = False, access: StationAccessService | None = None, settings_service=None, scan_debounce_ms: int = 2000, auto_recheck_ms: int = AUTO_RECHECK_MS, batch_codes=None, batch_lists=None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._controller = controller
         self._batch_codes = batch_codes
@@ -251,6 +253,13 @@ class ProductionPanel(QWidget):
         # Top up too: a new mode may need blocks from another master range.
         # The box is asked only when a block is missing or running low.
         self._readiness_timer.timeout.connect(lambda: self.check_station(top_up=True))
+
+        # While idle and NOT READY (e.g. the Golden Rig dropped off WiFi),
+        # re-check on our own: no logout/login or button press needed.
+        self._recheck_timer = QTimer(self)
+        self._recheck_timer.setSingleShot(True)
+        self._recheck_timer.setInterval(auto_recheck_ms)
+        self._recheck_timer.timeout.connect(self._auto_recheck)
 
         self.render()
 
@@ -537,7 +546,7 @@ class ProductionPanel(QWidget):
             self.readiness_summary.setText("READY - modules may be loaded")
             self.readiness_summary.setStyleSheet(f"color: {GREEN}; font-weight: 700;")
         else:
-            self.readiness_summary.setText("NOT READY - " + "; ".join(report.problems))
+            self.readiness_summary.setText("NOT READY - " + "; ".join(report.problems) + " (re-checking automatically)")
             self.readiness_summary.setStyleSheet(f"color: {RED}; font-weight: 700;")
         self.readiness_summary.setWordWrap(True)
 
@@ -567,6 +576,7 @@ class ProductionPanel(QWidget):
         """Stop background checks before the panel goes away."""
         self._shut_down = True
         self._readiness_timer.stop()
+        self._recheck_timer.stop()
 
     def _on_readiness_failed(self, message: str) -> None:
         self._report = None
@@ -579,7 +589,24 @@ class ProductionPanel(QWidget):
         if self._readiness_rerun:
             self._readiness_rerun = False
             self._readiness_timer.start()
+        self._schedule_auto_recheck()
         self.render()
+
+    def _idle(self) -> bool:
+        return self._snapshot is None or not self._snapshot.has_batch
+
+    def _schedule_auto_recheck(self) -> None:
+        """Keep re-checking while NOT READY between trays; stop once READY."""
+        if self._shut_down or not self._idle() or (self._report is not None and self._report.ready):
+            self._recheck_timer.stop()
+            return
+        self._recheck_timer.start()
+
+    def _auto_recheck(self) -> None:
+        if self._shut_down or not self._idle() or (self._report is not None and self._report.ready):
+            return
+        logger.info("Station NOT READY - re-checking automatically")
+        self.check_station(top_up=True)
 
     # ------------------------------------------------------------------
     # Actions

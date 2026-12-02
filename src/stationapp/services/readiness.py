@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import socket
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -233,12 +234,13 @@ def _file_check(name: str, path: Path | None) -> HealthCheck:
     return HealthCheck(name, Severity.OK, str(path))
 
 
-def approved_golden_rig_check(binding_service, ca_certificate: Path, *, probe_timeout: float = 1.0) -> GoldenRigCheck:
+def approved_golden_rig_check(binding_service, ca_certificate: Path, *, probe_timeout: float = 2.0, attempts: int = 3, pause: float = 0.5, resolver=DEFAULT_RESOLVER, sleep: Callable[[float], None] = time.sleep) -> GoldenRigCheck:
     """Approved binding exists, is enabled, and the rig is reachable.
 
     Rig identity itself is proven by certificate pinning on every RF
     request; this check only stops a batch from starting when the
-    approved rig is clearly missing.
+    approved rig is clearly missing. A WiFi rig can miss one probe, so
+    it is tried `attempts` times before it is reported unreachable.
     """
 
     def check() -> HealthCheck:
@@ -247,19 +249,29 @@ def approved_golden_rig_check(binding_service, ca_certificate: Path, *, probe_ti
         if not Path(ca_certificate).is_file():
             return HealthCheck("Golden Rig", Severity.FAIL, f"CA certificate missing: {ca_certificate}")
 
-        try:
-            # Never connect while an RF test talks to the rig: it would clash.
-            with golden_rig_exchange("READY reachability probe", wait=False), DEFAULT_RESOLVER.connect(binding.host, binding.port, timeout=probe_timeout):
-                pass
-        except GoldenRigBusy:
-            return HealthCheck("Golden Rig", Severity.OK, f"{binding.rig_id} at {binding.host}:{binding.port} - RF test in progress")
-        except OSError as exc:
-            return HealthCheck(
-                "Golden Rig",
-                Severity.FAIL,
-                f"Approved rig {binding.rig_id} unreachable at {binding.host}:{binding.port} ({exc}). Supervisor intervention required.",
-            )
+        error: OSError | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                # Never connect while an RF test talks to the rig: it would clash.
+                with golden_rig_exchange("READY reachability probe", wait=False), resolver.connect(binding.host, binding.port, timeout=probe_timeout):
+                    pass
+            except GoldenRigBusy:
+                return HealthCheck("Golden Rig", Severity.OK, f"{binding.rig_id} at {binding.host}:{binding.port} - RF test in progress")
+            except OSError as exc:
+                error = exc
+                logger.warning("Golden Rig probe %d/%d failed | rig=%s host=%s:%s | %s", attempt, attempts, binding.rig_id, binding.host, binding.port, exc)
+                if attempt < attempts:
+                    sleep(pause)
+                continue
+            if attempt > 1:
+                logger.info("Golden Rig reachable again on probe %d/%d | rig=%s", attempt, attempts, binding.rig_id)
+            return HealthCheck("Golden Rig", Severity.OK, f"{binding.rig_id} at {binding.host}:{binding.port}, approved by {binding.approved_by}")
 
-        return HealthCheck("Golden Rig", Severity.OK, f"{binding.rig_id} at {binding.host}:{binding.port}, approved by {binding.approved_by}")
+        return HealthCheck(
+            "Golden Rig",
+            Severity.FAIL,
+            f"Approved rig {binding.rig_id} unreachable at {binding.host}:{binding.port} ({error}). "
+            "Check the rig's power and WiFi; the station re-checks automatically.",
+        )
 
     return check

@@ -293,6 +293,30 @@ def test_start_waits_for_the_batch_code_series(panel, qtbot):
 
 
 @pytest.mark.unit
+def test_station_becomes_ready_again_by_itself_when_the_rig_returns(panel, qtbot):
+    widget, _controller, _operations = panel
+    rig = {"up": False}
+
+    def golden_rig():
+        if rig["up"]:
+            return HealthCheck("Golden Rig", Severity.OK, "back")
+        return HealthCheck("Golden Rig", Severity.FAIL, "unreachable")
+
+    widget._readiness._golden_rig_check = golden_rig
+    widget._recheck_timer.setInterval(50)
+    widget._readiness_timer.stop()
+    widget.check_station(top_up=True)
+    qtbot.waitUntil(lambda: widget._report is not None and not widget._report.ready and not widget._readiness_pending, timeout=5_000)
+    assert "re-checking automatically" in widget.readiness_summary.text()
+
+    rig["up"] = True                          # WiFi back: no login, no button
+    qtbot.waitUntil(lambda: widget._report.ready, timeout=5_000)
+    assert widget.readiness_summary.text().startswith("READY")
+    qtbot.waitUntil(lambda: not widget._readiness_pending, timeout=5_000)
+    assert not widget._recheck_timer.isActive()
+
+
+@pytest.mark.unit
 def test_retry_failed_repeats_only_the_failed_slots_together(panel, qtbot, monkeypatch):
     from stationapp.domain.slot import DeviceState
     from stationapp.ui.widgets.production_panel import RETRY_OPERATION

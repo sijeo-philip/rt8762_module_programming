@@ -569,64 +569,66 @@ File: [src/stationapp/services/box_reporting.py](../src/stationapp/services/box_
 - **class [`ReportInProgress`](../src/stationapp/services/box_reporting.py#L72)** (Exception) — A report is already running.
 - **class [`BatchIdCorrectionError`](../src/stationapp/services/box_reporting.py#L76)** (ValueError) — A corrected Batch Code is missing or breaks the box's rule.
 - **class [`RejectedModule`](../src/stationapp/services/box_reporting.py#L81)**
-  - [`words() -> str`](../src/stationapp/services/box_reporting.py#L87)
-- **class [`ReusedQr`](../src/stationapp/services/box_reporting.py#L92)** — A QR scanned again that is already bound on this station.
-- **class [`BadBatchId`](../src/stationapp/services/box_reporting.py#L102)** — A queued module whose Batch Code the SDK refuses (InvalidBatchIdError).
-  - [`key() -> tuple[int, int]`](../src/stationapp/services/box_reporting.py#L116)
-- **class [`HoldState`](../src/stationapp/services/box_reporting.py#L121)** — The line is stopped: on hold by the box, by a re-used QR, or by a Batch Code the box cannot accept.
-  - [`title() -> str`](../src/stationapp/services/box_reporting.py#L134)
-- **class [`ReportRun`](../src/stationapp/services/box_reporting.py#L143)**
-- **class [`ReportStatus`](../src/stationapp/services/box_reporting.py#L155)**
-  - [`on_hold() -> bool`](../src/stationapp/services/box_reporting.py#L166)
-- **class [`_Pending`](../src/stationapp/services/box_reporting.py#L171)**
-- [`modules_of(record) -> list[tuple[int, Module]]`](../src/stationapp/services/box_reporting.py#L177) — (slot, Module) for every module of a committed batch record that received a box address.
-- **class [`BoxReportService`](../src/stationapp/services/box_reporting.py#L192)**
-  - [`__init__(*, session_factory, station_id, gateway, blocks=…, on_session_ended=…) -> None`](../src/stationapp/services/box_reporting.py#L193)
-  - [`configured() -> bool`](../src/stationapp/services/box_reporting.py#L207)
-  - [`gateway() -> BoxGateway | None`](../src/stationapp/services/box_reporting.py#L211)
-  - [`running() -> bool`](../src/stationapp/services/box_reporting.py#L215)
-  - [`login_required() -> bool`](../src/stationapp/services/box_reporting.py#L219) — Modules wait because no one holds a box session.
-  - [`set_session_listener(callback) -> None`](../src/stationapp/services/box_reporting.py#L223)
-  - [`add_hold_listener(callback) -> None`](../src/stationapp/services/box_reporting.py#L226) — callback() after the station put itself on hold.
-  - [`add_cleared_listener(callback) -> None`](../src/stationapp/services/box_reporting.py#L230) — callback() after a Supervisor cleared the hold.
-  - [`report(trigger) -> ReportRun`](../src/stationapp/services/box_reporting.py#L236) — Send every queued module, up to one report of 500 modules.
-  - [`_report(trigger) -> ReportRun`](../src/stationapp/services/box_reporting.py#L247)
-  - [`_collect() -> _Pending`](../src/stationapp/services/box_reporting.py#L302)
-  - [`_record(trigger, pending, result) -> None`](../src/stationapp/services/box_reporting.py#L316)
-  - [`_failed(trigger, pending, detail) -> None`](../src/stationapp/services/box_reporting.py#L354)
-  - [`_event(batch_id, jig_id, slot, module, event_type, **payload) -> ManufacturingEvent`](../src/stationapp/services/box_reporting.py#L368)
-  - [`hold() -> HoldState`](../src/stationapp/services/box_reporting.py#L381)
-  - [`_bad_batch_ids() -> tuple[BadBatchId, ...]`](../src/stationapp/services/box_reporting.py#L408)
-  - [`_find_bad_batch_ids(pending) -> list[BadBatchId]`](../src/stationapp/services/box_reporting.py#L413) — Every module of the refused report whose Batch Code breaks the box's rule.
-  - [`_hold_for_batch_ids(bad, error) -> None`](../src/stationapp/services/box_reporting.py#L429)
-  - [`_call_listeners(listeners) -> None`](../src/stationapp/services/box_reporting.py#L445)
-  - [`hold_for_reused_qr(qr, previous, batch_id) -> None`](../src/stationapp/services/box_reporting.py#L454) — Stop the line: qr is already bound on this station.
-  - [`scanning_stopped() -> bool`](../src/stationapp/services/box_reporting.py#L474) — True while a re-used QR waits for a supervisor.
-  - [`reuse_approved(qr) -> bool`](../src/stationapp/services/box_reporting.py#L479)
-  - [`reuse_bound(qr) -> None`](../src/stationapp/services/box_reporting.py#L483) — The approved QR is bound again; the approval is used up.
-  - [`clear_hold(phone, pin, corrections=…) -> None`](../src/stationapp/services/box_reporting.py#L492) — A supervisor's phone and PIN, typed at the station (R16).
-  - [`_check_corrections(corrections) -> dict[tuple[int, int], str]`](../src/stationapp/services/box_reporting.py#L551) — The corrected Batch Codes, trimmed and checked against the box's rule.
-  - [`_apply_corrections(uow, bad, fixed, by) -> None`](../src/stationapp/services/box_reporting.py#L564) — Write the corrected Batch Codes into the queued trays; the next report sends them.
-  - [`_save_hold(session, on_hold, reason, rejected) -> None`](../src/stationapp/services/box_reporting.py#L590)
-  - [`status() -> ReportStatus`](../src/stationapp/services/box_reporting.py#L612)
-- [`_rejected_json(item) -> dict[str, str]`](../src/stationapp/services/box_reporting.py#L631)
-- [`_bad_json(item) -> dict[str, Any]`](../src/stationapp/services/box_reporting.py#L635)
-- [`_bad_batch_ids(session) -> tuple[BadBatchId, ...]`](../src/stationapp/services/box_reporting.py#L642)
-- [`_save_bad_batch_ids(session, bad, updated_by) -> None`](../src/stationapp/services/box_reporting.py#L648)
-- [`_qr_reuse_value(session) -> dict[str, list]`](../src/stationapp/services/box_reporting.py#L658)
-- [`_save_qr_reuse(session, value, updated_by) -> None`](../src/stationapp/services/box_reporting.py#L664)
-- **class [`BoxReportScheduler`](../src/stationapp/services/box_reporting.py#L673)** — Runs reports on a background thread; retries while modules wait.
-  - [`__init__(service, *, retry_seconds=…) -> None`](../src/stationapp/services/box_reporting.py#L676)
-  - [`service() -> BoxReportService`](../src/stationapp/services/box_reporting.py#L689)
-  - [`add_listener(callback) -> None`](../src/stationapp/services/box_reporting.py#L692)
-  - [`on_batch_committed(_batch=…) -> None`](../src/stationapp/services/box_reporting.py#L695) — Production hook: report each finished tray once (R11).
-  - [`request(trigger) -> bool`](../src/stationapp/services/box_reporting.py#L699) — Start a background report; False if one is already running.
-  - [`report_now(trigger) -> ReportRun`](../src/stationapp/services/box_reporting.py#L713) — Blocking report (e.g. before logout or closing the session).
-  - [`wait(timeout=…) -> None`](../src/stationapp/services/box_reporting.py#L724)
-  - [`shutdown() -> None`](../src/stationapp/services/box_reporting.py#L729)
-  - [`_run(trigger) -> None`](../src/stationapp/services/box_reporting.py#L733)
-  - [`_cancel_timer() -> None`](../src/stationapp/services/box_reporting.py#L750)
-  - [`_notify() -> None`](../src/stationapp/services/box_reporting.py#L755)
+  - [`words() -> str`](../src/stationapp/services/box_reporting.py#L90)
+- **class [`ReusedQr`](../src/stationapp/services/box_reporting.py#L98)** — A QR scanned again that is already bound on this station.
+- **class [`BadBatchId`](../src/stationapp/services/box_reporting.py#L108)** — A queued module whose Batch Code the SDK refuses (InvalidBatchIdError).
+  - [`key() -> tuple[int, int]`](../src/stationapp/services/box_reporting.py#L122)
+- **class [`HoldState`](../src/stationapp/services/box_reporting.py#L127)** — The line is stopped: on hold by the box, by a re-used QR, or by a Batch Code the box cannot accept.
+  - [`title() -> str`](../src/stationapp/services/box_reporting.py#L140)
+- **class [`ReportRun`](../src/stationapp/services/box_reporting.py#L149)**
+- **class [`ReportStatus`](../src/stationapp/services/box_reporting.py#L161)**
+  - [`on_hold() -> bool`](../src/stationapp/services/box_reporting.py#L172)
+- **class [`_Pending`](../src/stationapp/services/box_reporting.py#L177)**
+- [`modules_of(record) -> list[tuple[int, Module]]`](../src/stationapp/services/box_reporting.py#L183) — (slot, Module) for every module of a committed batch record that received a box address.
+- **class [`BoxReportService`](../src/stationapp/services/box_reporting.py#L201)**
+  - [`__init__(*, session_factory, station_id, gateway, blocks=…, on_session_ended=…) -> None`](../src/stationapp/services/box_reporting.py#L202)
+  - [`configured() -> bool`](../src/stationapp/services/box_reporting.py#L216)
+  - [`gateway() -> BoxGateway | None`](../src/stationapp/services/box_reporting.py#L220)
+  - [`running() -> bool`](../src/stationapp/services/box_reporting.py#L224)
+  - [`login_required() -> bool`](../src/stationapp/services/box_reporting.py#L228) — Modules wait because no one holds a box session.
+  - [`set_session_listener(callback) -> None`](../src/stationapp/services/box_reporting.py#L232)
+  - [`add_hold_listener(callback) -> None`](../src/stationapp/services/box_reporting.py#L235) — callback() after the station put itself on hold.
+  - [`add_cleared_listener(callback) -> None`](../src/stationapp/services/box_reporting.py#L239) — callback() after a Supervisor cleared the hold.
+  - [`report(trigger) -> ReportRun`](../src/stationapp/services/box_reporting.py#L245) — Send every queued module, up to one report of 500 modules.
+  - [`_report(trigger) -> ReportRun`](../src/stationapp/services/box_reporting.py#L256)
+  - [`_collect() -> _Pending`](../src/stationapp/services/box_reporting.py#L311)
+  - [`_record(trigger, pending, result) -> None`](../src/stationapp/services/box_reporting.py#L325)
+  - [`_trace(session, row, slot, module)`](../src/stationapp/services/box_reporting.py#L374) — The earlier module on this station with the same MAC as module.
+  - [`_failed(trigger, pending, detail) -> None`](../src/stationapp/services/box_reporting.py#L381)
+  - [`_event(batch_id, jig_id, slot, module, event_type, **payload) -> ManufacturingEvent`](../src/stationapp/services/box_reporting.py#L395)
+  - [`hold() -> HoldState`](../src/stationapp/services/box_reporting.py#L408)
+  - [`_bad_batch_ids() -> tuple[BadBatchId, ...]`](../src/stationapp/services/box_reporting.py#L435)
+  - [`_find_bad_batch_ids(pending) -> list[BadBatchId]`](../src/stationapp/services/box_reporting.py#L440) — Every module of the refused report whose Batch Code breaks the box's rule.
+  - [`_hold_for_batch_ids(bad, error) -> None`](../src/stationapp/services/box_reporting.py#L456)
+  - [`_call_listeners(listeners) -> None`](../src/stationapp/services/box_reporting.py#L472)
+  - [`hold_for_reused_qr(qr, previous, batch_id) -> None`](../src/stationapp/services/box_reporting.py#L481) — Stop the line: qr is already bound on this station.
+  - [`scanning_stopped() -> bool`](../src/stationapp/services/box_reporting.py#L501) — True while a re-used QR waits for a supervisor.
+  - [`reuse_approved(qr) -> bool`](../src/stationapp/services/box_reporting.py#L506)
+  - [`reuse_bound(qr) -> None`](../src/stationapp/services/box_reporting.py#L510) — The approved QR is bound again; the approval is used up.
+  - [`clear_hold(phone, pin, corrections=…) -> None`](../src/stationapp/services/box_reporting.py#L519) — A supervisor's phone and PIN, typed at the station (R16).
+  - [`_check_corrections(corrections) -> dict[tuple[int, int], str]`](../src/stationapp/services/box_reporting.py#L578) — The corrected Batch Codes, trimmed and checked against the box's rule.
+  - [`_apply_corrections(uow, bad, fixed, by) -> None`](../src/stationapp/services/box_reporting.py#L591) — Write the corrected Batch Codes into the queued trays; the next report sends them.
+  - [`_save_hold(session, on_hold, reason, rejected) -> None`](../src/stationapp/services/box_reporting.py#L617)
+  - [`status() -> ReportStatus`](../src/stationapp/services/box_reporting.py#L639)
+- [`_rejected_json(item) -> dict[str, str | None]`](../src/stationapp/services/box_reporting.py#L658)
+- [`_bad_json(item) -> dict[str, Any]`](../src/stationapp/services/box_reporting.py#L662)
+- [`_bad_batch_ids(session) -> tuple[BadBatchId, ...]`](../src/stationapp/services/box_reporting.py#L669)
+- [`_save_bad_batch_ids(session, bad, updated_by) -> None`](../src/stationapp/services/box_reporting.py#L675)
+- [`_qr_reuse_value(session) -> dict[str, list]`](../src/stationapp/services/box_reporting.py#L685)
+- [`_save_qr_reuse(session, value, updated_by) -> None`](../src/stationapp/services/box_reporting.py#L691)
+- **class [`BoxReportScheduler`](../src/stationapp/services/box_reporting.py#L700)** — Runs reports on a background thread; retries while modules wait.
+  - [`__init__(service, *, retry_seconds=…) -> None`](../src/stationapp/services/box_reporting.py#L703)
+  - [`service() -> BoxReportService`](../src/stationapp/services/box_reporting.py#L721)
+  - [`add_listener(callback) -> None`](../src/stationapp/services/box_reporting.py#L724)
+  - [`on_batch_committed(_batch=…) -> None`](../src/stationapp/services/box_reporting.py#L727) — Production hook: report each finished tray once (R11).
+  - [`request(trigger) -> bool`](../src/stationapp/services/box_reporting.py#L731) — Start a background report; False if one is already running.
+  - [`report_now(trigger) -> ReportRun`](../src/stationapp/services/box_reporting.py#L747) — Blocking report (e.g. before logout or closing the session).
+  - [`wait(timeout=…) -> None`](../src/stationapp/services/box_reporting.py#L758)
+  - [`wait_for_report(timeout) -> ReportRun | None`](../src/stationapp/services/box_reporting.py#L763) — Wait up to timeout seconds for the running report (including the run a just-committed tray asked for) and return its outcome.
+  - [`shutdown() -> None`](../src/stationapp/services/box_reporting.py#L780)
+  - [`_run(trigger) -> None`](../src/stationapp/services/box_reporting.py#L784)
+  - [`_cancel_timer() -> None`](../src/stationapp/services/box_reporting.py#L810)
+  - [`_notify() -> None`](../src/stationapp/services/box_reporting.py#L815)
 
 ### `stationapp.services.contracts`
 
@@ -973,50 +975,50 @@ File: [src/stationapp/services/production.py](../src/stationapp/services/product
   - [`advance(cancellation_token=…) -> None`](../src/stationapp/services/production.py#L509) — Perform the current operator confirmation and any automatic stage.
   - [`scan_qr(raw) -> int`](../src/stationapp/services/production.py#L554) — Bind a scanned QR to the next eligible slot (ascending order).
   - [`_temporary_stock_macs(batch, slots) -> tuple[AllocatedMac, ...]`](../src/stationapp/services/production.py#L626) — Per-slot temporary Stock MACs of a Stock + Pricol batch.
-  - [`_qr_owner(qr, batch_id) -> str | None`](../src/stationapp/services/production.py#L639)
-  - [`add_commit_listener(callback) -> None`](../src/stationapp/services/production.py#L646) — callback(batch) after a batch is committed and queued for upload.
-  - [`abort_batch(*, reason, actor_id=…, supervisor=…) -> None`](../src/stationapp/services/production.py#L650) — Supervisor disposition of a batch that cannot continue.
-  - [`restart_batch(*, actor_id=…, supervisor=…) -> None`](../src/stationapp/services/production.py#L681) — Send the tray back to its first step, keeping its MAC addresses.
-  - [`release_batch() -> None`](../src/stationapp/services/production.py#L758) — Prepare for the next batch once the current one is finished.
-  - [`retry_slot(slot_number, cancellation_token=…) -> None`](../src/stationapp/services/production.py#L771) — Repeat, on one failed slot only, the step it failed.
-  - [`retry_failed(cancellation_token=…) -> tuple[int, ...]`](../src/stationapp/services/production.py#L783) — RETRY FAILED: repeat, together, the failed step of every slot that may be retried now (snapshot().retry_slots). Each slot repeats its own step; modules that passed are not touched. Same rules as retry_slot. Returns the slots retried. Blocking: call on a worker thread.
-  - [`_retry(requested, token) -> tuple[int, ...]`](../src/stationapp/services/production.py#L791) — requested None: every slot that may be retried now.
-  - [`_retry_event(batch, number, step, count) -> ManufacturingEvent`](../src/stationapp/services/production.py#L869) — STAGE_RETRY event of one slot (caller holds the lock).
-  - [`_run_slot_retry(batch, number, step, count, token) -> None`](../src/stationapp/services/production.py#L881)
-  - [`_retry_rf(batch, counts, token) -> None`](../src/stationapp/services/production.py#L950) — Golden Rig RF test of every slot being retried, in ONE rig request (counts: slot -> retry number). With Pricol to follow, each slot's Pricol MAC is secured first, so a pass always joins the Pricol step. Every slot keeps its earlier result until the rig has given a valid new one: a rig that cannot test leaves them as they were, ready to retry.
-  - [`_reserve(batch, purpose, numbers) -> tuple[AllocatedMac, ...]`](../src/stationapp/services/production.py#L1017) — Reserve one MAC per slot (caller holds the lock).
-  - [`_reserve_one(batch, purpose, number) -> AllocatedMac`](../src/stationapp/services/production.py#L1035)
-  - [`_abandon_retry(batch, number, reason=…) -> None`](../src/stationapp/services/production.py#L1039) — A retry stopped before its result: the module goes back on HOLD.
-  - [`_advance(batch, token) -> None`](../src/stationapp/services/production.py#L1051)
-  - [`_run_automatic(batch, token) -> None`](../src/stationapp/services/production.py#L1139) — Run automatic stages until the batch needs the operator.
-  - [`_program_stage(batch, purpose, token) -> None`](../src/stationapp/services/production.py#L1184)
-  - [`_readback_stage(batch, purpose, token) -> None`](../src/stationapp/services/production.py#L1203)
-  - [`_program_once(number, target, *, stock, token, prefix=…, retry=…) -> tuple[bool, bool, dict[str, Any]]`](../src/stationapp/services/production.py#L1221) — One MPCLI programming run: (succeeded, module_not_detected, detail).
-  - [`_record_programming(batch, number, target, *, stock, succeeded, not_detected, detail, retry) -> None`](../src/stationapp/services/production.py#L1259) — Apply one programming outcome (caller holds the lock).
-  - [`_readback_once(number, target, *, stock, token, prefix=…, retry=…) -> tuple[Any, str | None]`](../src/stationapp/services/production.py#L1302) — One MPCLI MAC readback: (reported MAC or None, failure reason).
-  - [`_record_readback(batch, number, target, *, stock, reported, reason, retry) -> None`](../src/stationapp/services/production.py#L1323) — Apply one readback outcome (caller holds the lock).
-  - [`_rf_stage(batch, token) -> None`](../src/stationapp/services/production.py#L1355)
-  - [`_run_rf(batch, targets, token, *, purpose) -> GoldenRigTestReport`](../src/stationapp/services/production.py#L1390) — The only path to the Golden Rig: one request at a time, holding the station's rig lock for the whole exchange, so an RF retry never meets the tray's RF test (or a supervisor check) at the rig.
-  - [`_rf_events(batch, report, result, **extra) -> list[ManufacturingEvent]`](../src/stationapp/services/production.py#L1404)
-  - [`_after_rf(batch) -> None`](../src/stationapp/services/production.py#L1424)
-  - [`_functional_stage(batch, *, dfu, token) -> None`](../src/stationapp/services/production.py#L1461)
-  - [`_functional_once(batch, number, com_port, *, dfu, token, prefix=…, retry=…) -> tuple[bool | None, str | None, dict[str, Any]]`](../src/stationapp/services/production.py#L1476) — One PRICOLAPP/PRICOLDFU test: (passed or None, reason, evidence).
-  - [`_record_functional(batch, number, com_port, *, dfu, passed, reason, evidence, retry) -> None`](../src/stationapp/services/production.py#L1502) — Apply one functional test outcome (caller holds the lock).
-  - [`_finalise(batch) -> None`](../src/stationapp/services/production.py#L1530) — Final validation, commit, and queue for server upload.
-  - [`_allocate_batch_codes(batch) -> tuple[dict[int, str], BatchCodeState | None, tuple[str, ...]]`](../src/stationapp/services/production.py#L1573) — Batch Code of every module of a tray about to be committed, the state after the tray, and the codes the tray filled up.
-  - [`_parallel(slots, run) -> None`](../src/stationapp/services/production.py#L1594) — One worker per eligible slot; a failing slot never stops others.
-  - [`_target(batch, number, purpose) -> ProgrammingTarget`](../src/stationapp/services/production.py#L1612)
-  - [`_set_activity(number, text, progress) -> None`](../src/stationapp/services/production.py#L1624)
-  - [`_fail(message) -> None`](../src/stationapp/services/production.py#L1629)
-  - [`_require_access() -> tuple[str, str]`](../src/stationapp/services/production.py#L1634)
-  - [`_require_batch() -> Batch`](../src/stationapp/services/production.py#L1641)
-  - [`_notify() -> None`](../src/stationapp/services/production.py#L1646)
-  - [`_event(batch, event_type, *, slot=…, **payload) -> ManufacturingEvent`](../src/stationapp/services/production.py#L1653)
-  - [`_disposition_events(batch) -> list[ManufacturingEvent]`](../src/stationapp/services/production.py#L1665)
-- [`_log_programming_failure(number, stage, outcome, programming, retry) -> None`](../src/stationapp/services/production.py#L1673) — Why an MPCLI run failed, in the station log: exit code, the parser's reason and the last lines MPCLI printed (stdout + stderr).
-- [`_same_mac(reported, expected) -> bool`](../src/stationapp/services/production.py#L1693)
-- [`_firmware_identity(path) -> dict[str, str] | None`](../src/stationapp/services/production.py#L1700) — Path and SHA-256 of a firmware image, for the traceability record.
-- [`build_batch_record(batch, *, batch_codes=…) -> dict[str, Any]`](../src/stationapp/services/production.py#L1711) — Self-contained upload record preserving original identity and time.
+  - [`_qr_owner(qr, batch) -> str | None`](../src/stationapp/services/production.py#L639)
+  - [`add_commit_listener(callback) -> None`](../src/stationapp/services/production.py#L648) — callback(batch) after a batch is committed and queued for upload.
+  - [`abort_batch(*, reason, actor_id=…, supervisor=…) -> None`](../src/stationapp/services/production.py#L652) — Supervisor disposition of a batch that cannot continue.
+  - [`restart_batch(*, actor_id=…, supervisor=…) -> None`](../src/stationapp/services/production.py#L683) — Send the tray back to its first step, keeping its MAC addresses.
+  - [`release_batch() -> None`](../src/stationapp/services/production.py#L760) — Prepare for the next batch once the current one is finished.
+  - [`retry_slot(slot_number, cancellation_token=…) -> None`](../src/stationapp/services/production.py#L773) — Repeat, on one failed slot only, the step it failed.
+  - [`retry_failed(cancellation_token=…) -> tuple[int, ...]`](../src/stationapp/services/production.py#L785) — RETRY FAILED: repeat, together, the failed step of every slot that may be retried now (snapshot().retry_slots). Each slot repeats its own step; modules that passed are not touched. Same rules as retry_slot. Returns the slots retried. Blocking: call on a worker thread.
+  - [`_retry(requested, token) -> tuple[int, ...]`](../src/stationapp/services/production.py#L793) — requested None: every slot that may be retried now.
+  - [`_retry_event(batch, number, step, count) -> ManufacturingEvent`](../src/stationapp/services/production.py#L871) — STAGE_RETRY event of one slot (caller holds the lock).
+  - [`_run_slot_retry(batch, number, step, count, token) -> None`](../src/stationapp/services/production.py#L883)
+  - [`_retry_rf(batch, counts, token) -> None`](../src/stationapp/services/production.py#L952) — Golden Rig RF test of every slot being retried, in ONE rig request (counts: slot -> retry number). With Pricol to follow, each slot's Pricol MAC is secured first, so a pass always joins the Pricol step. Every slot keeps its earlier result until the rig has given a valid new one: a rig that cannot test leaves them as they were, ready to retry.
+  - [`_reserve(batch, purpose, numbers) -> tuple[AllocatedMac, ...]`](../src/stationapp/services/production.py#L1019) — Reserve one MAC per slot (caller holds the lock).
+  - [`_reserve_one(batch, purpose, number) -> AllocatedMac`](../src/stationapp/services/production.py#L1037)
+  - [`_abandon_retry(batch, number, reason=…) -> None`](../src/stationapp/services/production.py#L1041) — A retry stopped before its result: the module goes back on HOLD.
+  - [`_advance(batch, token) -> None`](../src/stationapp/services/production.py#L1053)
+  - [`_run_automatic(batch, token) -> None`](../src/stationapp/services/production.py#L1141) — Run automatic stages until the batch needs the operator.
+  - [`_program_stage(batch, purpose, token) -> None`](../src/stationapp/services/production.py#L1186)
+  - [`_readback_stage(batch, purpose, token) -> None`](../src/stationapp/services/production.py#L1205)
+  - [`_program_once(number, target, *, stock, token, prefix=…, retry=…) -> tuple[bool, bool, dict[str, Any]]`](../src/stationapp/services/production.py#L1223) — One MPCLI programming run: (succeeded, module_not_detected, detail).
+  - [`_record_programming(batch, number, target, *, stock, succeeded, not_detected, detail, retry) -> None`](../src/stationapp/services/production.py#L1261) — Apply one programming outcome (caller holds the lock).
+  - [`_readback_once(number, target, *, stock, token, prefix=…, retry=…) -> tuple[Any, str | None]`](../src/stationapp/services/production.py#L1304) — One MPCLI MAC readback: (reported MAC or None, failure reason).
+  - [`_record_readback(batch, number, target, *, stock, reported, reason, retry) -> None`](../src/stationapp/services/production.py#L1325) — Apply one readback outcome (caller holds the lock).
+  - [`_rf_stage(batch, token) -> None`](../src/stationapp/services/production.py#L1357)
+  - [`_run_rf(batch, targets, token, *, purpose) -> GoldenRigTestReport`](../src/stationapp/services/production.py#L1392) — The only path to the Golden Rig: one request at a time, holding the station's rig lock for the whole exchange, so an RF retry never meets the tray's RF test (or a supervisor check) at the rig.
+  - [`_rf_events(batch, report, result, **extra) -> list[ManufacturingEvent]`](../src/stationapp/services/production.py#L1406)
+  - [`_after_rf(batch) -> None`](../src/stationapp/services/production.py#L1426)
+  - [`_functional_stage(batch, *, dfu, token) -> None`](../src/stationapp/services/production.py#L1463)
+  - [`_functional_once(batch, number, com_port, *, dfu, token, prefix=…, retry=…) -> tuple[bool | None, str | None, dict[str, Any]]`](../src/stationapp/services/production.py#L1478) — One PRICOLAPP/PRICOLDFU test: (passed or None, reason, evidence).
+  - [`_record_functional(batch, number, com_port, *, dfu, passed, reason, evidence, retry) -> None`](../src/stationapp/services/production.py#L1504) — Apply one functional test outcome (caller holds the lock).
+  - [`_finalise(batch) -> None`](../src/stationapp/services/production.py#L1532) — Final validation, commit, and queue for server upload.
+  - [`_allocate_batch_codes(batch) -> tuple[dict[int, str], BatchCodeState | None, tuple[str, ...]]`](../src/stationapp/services/production.py#L1576) — Batch Code of every module of a tray about to be committed, the state after the tray, and the codes the tray filled up.
+  - [`_parallel(slots, run) -> None`](../src/stationapp/services/production.py#L1597) — One worker per eligible slot; a failing slot never stops others.
+  - [`_target(batch, number, purpose) -> ProgrammingTarget`](../src/stationapp/services/production.py#L1615)
+  - [`_set_activity(number, text, progress) -> None`](../src/stationapp/services/production.py#L1627)
+  - [`_fail(message) -> None`](../src/stationapp/services/production.py#L1632)
+  - [`_require_access() -> tuple[str, str]`](../src/stationapp/services/production.py#L1637)
+  - [`_require_batch() -> Batch`](../src/stationapp/services/production.py#L1644)
+  - [`_notify() -> None`](../src/stationapp/services/production.py#L1649)
+  - [`_event(batch, event_type, *, slot=…, **payload) -> ManufacturingEvent`](../src/stationapp/services/production.py#L1656)
+  - [`_disposition_events(batch) -> list[ManufacturingEvent]`](../src/stationapp/services/production.py#L1668)
+- [`_log_programming_failure(number, stage, outcome, programming, retry) -> None`](../src/stationapp/services/production.py#L1676) — Why an MPCLI run failed, in the station log: exit code, the parser's reason and the last lines MPCLI printed (stdout + stderr).
+- [`_same_mac(reported, expected) -> bool`](../src/stationapp/services/production.py#L1696)
+- [`_firmware_identity(path) -> dict[str, str] | None`](../src/stationapp/services/production.py#L1703) — Path and SHA-256 of a firmware image, for the traceability record.
+- [`build_batch_record(batch, *, batch_codes=…, notes=…) -> dict[str, Any]`](../src/stationapp/services/production.py#L1714) — Self-contained upload record preserving original identity and time.
 
 ### `stationapp.services.production_records`
 
@@ -1243,7 +1245,7 @@ File: [src/stationapp/services/workflow.py](../src/stationapp/services/workflow.
 - **class [`OperatorWorkflow`](../src/stationapp/services/workflow.py#L64)** — Simple immutable projection consumed by the GUI.
 - **class [`WorkflowService`](../src/stationapp/services/workflow.py#L84)** — Translate domain batch state into operator-facing workflow.
   - [`describe(batch) -> OperatorWorkflow`](../src/stationapp/services/workflow.py#L87)
-  - [`_automatic(batch, *, headline, instruction) -> OperatorWorkflow`](../src/stationapp/services/workflow.py#L430)
+  - [`_automatic(batch, *, headline, instruction) -> OperatorWorkflow`](../src/stationapp/services/workflow.py#L431)
 
 <a id="data-layer"></a>
 
@@ -1441,11 +1443,12 @@ File: [src/stationapp/data/production_repository.py](../src/stationapp/data/prod
   - [`save_and_enqueue(batch, events, upload_payload, *, batch_code_state=…) -> str`](../src/stationapp/data/production_repository.py#L211) — Commit final batch state and queue its upload atomically.
   - [`restart(batch, events) -> None`](../src/stationapp/data/production_repository.py#L234) — Persist a restarted tray. The QRs scanned before the restart are released, except a re-worked module's: its registry row keeps the supervisor's approval for this tray.
   - [`module_qr_in_use(module_qr) -> bool`](../src/stationapp/data/production_repository.py#L245)
-  - [`module_qr_owner(module_qr, *, ignore_batch=…) -> str | None`](../src/stationapp/data/production_repository.py#L248) — Where the QR is already used on this station. ignore_batch: a binding in this batch (before a restart) does not count.
-  - [`bind_module_qr(batch, events, *, module_qr, slot_number, server_status, rework_of=…) -> None`](../src/stationapp/data/production_repository.py#L256) — Persist a QR binding and its registry entry in one transaction.
-  - [`available_count(purpose) -> int`](../src/stationapp/data/production_repository.py#L294)
-  - [`pending_upload_count() -> int`](../src/stationapp/data/production_repository.py#L298)
-- [`_drop_registry_rows(session, batch_id, *, keep=…, keep_reworked=…) -> None`](../src/stationapp/data/production_repository.py#L303) — Remove this batch's QR registry rows, except the QRs in keep and, with keep_reworked, a re-worked module's (approved for this tray).
+  - [`module_qr_owner(module_qr, *, ignore_batch=…, scanned_in_tray=…) -> str | None`](../src/stationapp/data/production_repository.py#L248) — Where the QR is already used on this station, with the earlier module's MAC, Batch Code and how many modules back it was. ignore_batch: a binding in this batch (before a restart) does not count. scanned_in_tray: modules already scanned in this tray.
+  - [`rework_notes(batch_id) -> dict[int, str]`](../src/stationapp/data/production_repository.py#L258) — slot -> where each re-worked module of this tray was bound before (the supervisor-approved repeated QR), for the box note.
+  - [`bind_module_qr(batch, events, *, module_qr, slot_number, server_status, rework_of=…) -> None`](../src/stationapp/data/production_repository.py#L271) — Persist a QR binding and its registry entry in one transaction.
+  - [`available_count(purpose) -> int`](../src/stationapp/data/production_repository.py#L309)
+  - [`pending_upload_count() -> int`](../src/stationapp/data/production_repository.py#L313)
+- [`_drop_registry_rows(session, batch_id, *, keep=…, keep_reworked=…) -> None`](../src/stationapp/data/production_repository.py#L318) — Remove this batch's QR registry rows, except the QRs in keep and, with keep_reworked, a re-worked module's (approved for this tray).
 
 ### `stationapp.data.repositories`
 
@@ -1483,24 +1486,32 @@ File: [src/stationapp/data/sync_repository.py](../src/stationapp/data/sync_repos
 
 > Session-bound repositories for the module QR registry and box reports.
 
-- [`utc_now() -> datetime`](../src/stationapp/data/sync_repository.py#L25)
-- **class [`QrRegistryRepository`](../src/stationapp/data/sync_repository.py#L29)**
-  - [`__init__(session) -> None`](../src/stationapp/data/sync_repository.py#L30)
-  - [`get(module_qr) -> ModuleQrRegistryModel | None`](../src/stationapp/data/sync_repository.py#L33)
-  - [`add(*, module_qr, source, station_id, batch_id, slot_number, server_status, bound_at=…) -> ModuleQrRegistryModel`](../src/stationapp/data/sync_repository.py#L36)
-  - [`rebind(*, module_qr, station_id, batch_id, slot_number, server_status, previous) -> ModuleQrRegistryModel`](../src/stationapp/data/sync_repository.py#L50) — A re-worked module: the QR now points at its new binding.
-  - [`set_status(module_qr, server_status, detail=…) -> None`](../src/stationapp/data/sync_repository.py#L62)
-  - [`conflicts() -> list[ModuleQrRegistryModel]`](../src/stationapp/data/sync_repository.py#L69)
-  - [`count_by_status(status) -> int`](../src/stationapp/data/sync_repository.py#L76)
-- **class [`ReportQueueRepository`](../src/stationapp/data/sync_repository.py#L85)** — Committed batches (outbox rows) not yet recorded by the box.
-  - [`__init__(session) -> None`](../src/stationapp/data/sync_repository.py#L88)
-  - [`pending(limit=…) -> list[OutboxModel]`](../src/stationapp/data/sync_repository.py#L91)
-  - [`mark_uploaded(outbox_rows) -> None`](../src/stationapp/data/sync_repository.py#L97)
-  - [`mark_failed(outbox_ids, error) -> None`](../src/stationapp/data/sync_repository.py#L112)
-  - [`start_run(trigger) -> SyncRunModel`](../src/stationapp/data/sync_repository.py#L123)
-  - [`last_runs(limit=…) -> list[SyncRunModel]`](../src/stationapp/data/sync_repository.py#L129)
-  - [`last_success() -> SyncRunModel | None`](../src/stationapp/data/sync_repository.py#L132)
-- [`module_qr_owner(session, module_qr, *, ignore_batch=…) -> str | None`](../src/stationapp/data/sync_repository.py#L138) — Where a QR is already used, from the registry or batch history.
+- [`utc_now() -> datetime`](../src/stationapp/data/sync_repository.py#L29)
+- **class [`QrRegistryRepository`](../src/stationapp/data/sync_repository.py#L33)**
+  - [`__init__(session) -> None`](../src/stationapp/data/sync_repository.py#L34)
+  - [`get(module_qr) -> ModuleQrRegistryModel | None`](../src/stationapp/data/sync_repository.py#L37)
+  - [`add(*, module_qr, source, station_id, batch_id, slot_number, server_status, bound_at=…) -> ModuleQrRegistryModel`](../src/stationapp/data/sync_repository.py#L40)
+  - [`rebind(*, module_qr, station_id, batch_id, slot_number, server_status, previous) -> ModuleQrRegistryModel`](../src/stationapp/data/sync_repository.py#L54) — A re-worked module: the QR now points at its new binding.
+  - [`set_status(module_qr, server_status, detail=…) -> None`](../src/stationapp/data/sync_repository.py#L66)
+  - [`conflicts() -> list[ModuleQrRegistryModel]`](../src/stationapp/data/sync_repository.py#L73)
+  - [`count_by_status(status) -> int`](../src/stationapp/data/sync_repository.py#L80)
+- **class [`ReportQueueRepository`](../src/stationapp/data/sync_repository.py#L89)** — Committed batches (outbox rows) not yet recorded by the box.
+  - [`__init__(session) -> None`](../src/stationapp/data/sync_repository.py#L92)
+  - [`pending(limit=…) -> list[OutboxModel]`](../src/stationapp/data/sync_repository.py#L95)
+  - [`mark_uploaded(outbox_rows) -> None`](../src/stationapp/data/sync_repository.py#L101)
+  - [`mark_failed(outbox_ids, error) -> None`](../src/stationapp/data/sync_repository.py#L116)
+  - [`start_run(trigger) -> SyncRunModel`](../src/stationapp/data/sync_repository.py#L127)
+  - [`last_runs(limit=…) -> list[SyncRunModel]`](../src/stationapp/data/sync_repository.py#L133)
+  - [`last_success() -> SyncRunModel | None`](../src/stationapp/data/sync_repository.py#L136)
+- [`module_qr_owner(session, module_qr, *, ignore_batch=…, scanned_in_tray=…) -> str | None`](../src/stationapp/data/sync_repository.py#L142) — Where a QR is already used, from the registry or batch history, with the earlier module's details when this station finished it.
+- **class [`ModuleTrace`](../src/stationapp/data/sync_repository.py#L176)** — The earlier module, finished on this station, that carries the same QR or MAC as the current one.
+  - [`details() -> str`](../src/stationapp/data/sync_repository.py#L189)
+  - [`describe() -> str`](../src/stationapp/data/sync_repository.py#L200) — One line for the hold screen, the log and the event.
+  - [`back() -> str`](../src/stationapp/data/sync_repository.py#L212)
+- [`trace_earlier_module(session, *, qr=…, mac=…, exclude_qr=…, before_outbox_id=…, current_position=…) -> ModuleTrace | None`](../src/stationapp/data/sync_repository.py#L216) — The latest module this station finished with this QR or this final MAC, from the committed tray records (newest first).
+- [`tray_modules(payload) -> list[dict[str, Any]]`](../src/stationapp/data/sync_repository.py#L250) — The modules (slots with a QR) of a tray record, in slot order.
+- [`_compact(mac) -> str | None`](../src/stationapp/data/sync_repository.py#L255)
+- [`_local_time(iso) -> str | None`](../src/stationapp/data/sync_repository.py#L262)
 
 ### `stationapp.data.unit_of_work`
 
@@ -2132,24 +2143,24 @@ File: [src/stationapp/ui/main_window.py](../src/stationapp/ui/main_window.py)
   - [`__init__(context) -> None`](../src/stationapp/ui/main_window.py#L83)
   - [`_build_ui() -> None`](../src/stationapp/ui/main_window.py#L140)
   - [`_build_production_tab() -> QWidget`](../src/stationapp/ui/main_window.py#L282)
-  - [`refresh_health() -> None`](../src/stationapp/ui/main_window.py#L317) — Run the health checks and render the result. Run synchronously for now. Once the LAN server arrives (Stage 2) thread -- but only then. Adding thread Machinery before there is anything slow to run would be premature.
-  - [`_populate_table(checks) -> None`](../src/stationapp/ui/main_window.py#L332)
-  - [`refresh_serial_topology() -> None`](../src/stationapp/ui/main_window.py#L344) — Refresh and render current jig serial topology.
-  - [`_render_serial_topology(topology) -> None`](../src/stationapp/ui/main_window.py#L379)
-  - [`closeEvent(event) -> None`](../src/stationapp/ui/main_window.py#L467) — Request cooperative shutdown of all active oeprations
-  - [`_start_pos_scanner() -> None`](../src/stationapp/ui/main_window.py#L525)
-  - [`attach_pos_scanner(bridge) -> None`](../src/stationapp/ui/main_window.py#L535)
-  - [`_on_pos_scan(raw) -> None`](../src/stationapp/ui/main_window.py#L539) — A HID POS read goes where a keyboard scan would have gone: the module QR field while the batch is waiting for a QR.
-  - [`shutdown(timeout_ms=…) -> None`](../src/stationapp/ui/main_window.py#L552) — Stop timers and background work (application exit, tests).
-  - [`_on_hold_changed() -> None`](../src/stationapp/ui/main_window.py#L570) — Open the blocking hold screen while the station is on hold.
-  - [`_check_inactivity() -> None`](../src/stationapp/ui/main_window.py#L601) — End lapsed logins (recorded and audited), then follow the view.
-  - [`_update_view() -> None`](../src/stationapp/ui/main_window.py#L611) — Login page, Operator view or Supervisor view.
-  - [`show_batch_snapshot(view) -> None`](../src/stationapp/ui/main_window.py#L643) — Render an already-projected manufacturing snapshot.
-  - [`show_batch(batch) -> None`](../src/stationapp/ui/main_window.py#L658) — Convenience adapter for GUI-thread batch updates.
-  - [`clear_active_batch() -> None`](../src/stationapp/ui/main_window.py#L663) — Clear display after the production controller closes a batch.
-- **class [`ActivityFilter`](../src/stationapp/ui/main_window.py#L673)** (QObject) — Application-wide event filter: real input resets the inactivity timer. Input that arrives after the logins lapsed ends them and is dropped, so the click that wakes an idle station acts on nothing.
-  - [`__init__(access, parent=…) -> None`](../src/stationapp/ui/main_window.py#L686)
-  - [`eventFilter(watched, event) -> bool`](../src/stationapp/ui/main_window.py#L690)
+  - [`refresh_health() -> None`](../src/stationapp/ui/main_window.py#L318) — Run the health checks and render the result. Run synchronously for now. Once the LAN server arrives (Stage 2) thread -- but only then. Adding thread Machinery before there is anything slow to run would be premature.
+  - [`_populate_table(checks) -> None`](../src/stationapp/ui/main_window.py#L333)
+  - [`refresh_serial_topology() -> None`](../src/stationapp/ui/main_window.py#L345) — Refresh and render current jig serial topology.
+  - [`_render_serial_topology(topology) -> None`](../src/stationapp/ui/main_window.py#L380)
+  - [`closeEvent(event) -> None`](../src/stationapp/ui/main_window.py#L468) — Request cooperative shutdown of all active oeprations
+  - [`_start_pos_scanner() -> None`](../src/stationapp/ui/main_window.py#L526)
+  - [`attach_pos_scanner(bridge) -> None`](../src/stationapp/ui/main_window.py#L536)
+  - [`_on_pos_scan(raw) -> None`](../src/stationapp/ui/main_window.py#L540) — A HID POS read goes where a keyboard scan would have gone: the module QR field while the batch is waiting for a QR.
+  - [`shutdown(timeout_ms=…) -> None`](../src/stationapp/ui/main_window.py#L553) — Stop timers and background work (application exit, tests).
+  - [`_on_hold_changed() -> None`](../src/stationapp/ui/main_window.py#L571) — Open the blocking hold screen while the station is on hold.
+  - [`_check_inactivity() -> None`](../src/stationapp/ui/main_window.py#L602) — End lapsed logins (recorded and audited), then follow the view.
+  - [`_update_view() -> None`](../src/stationapp/ui/main_window.py#L612) — Login page, Operator view or Supervisor view.
+  - [`show_batch_snapshot(view) -> None`](../src/stationapp/ui/main_window.py#L644) — Render an already-projected manufacturing snapshot.
+  - [`show_batch(batch) -> None`](../src/stationapp/ui/main_window.py#L659) — Convenience adapter for GUI-thread batch updates.
+  - [`clear_active_batch() -> None`](../src/stationapp/ui/main_window.py#L664) — Clear display after the production controller closes a batch.
+- **class [`ActivityFilter`](../src/stationapp/ui/main_window.py#L674)** (QObject) — Application-wide event filter: real input resets the inactivity timer. Input that arrives after the logins lapsed ends them and is dropped, so the click that wakes an idle station acts on nothing.
+  - [`__init__(access, parent=…) -> None`](../src/stationapp/ui/main_window.py#L687)
+  - [`eventFilter(watched, event) -> bool`](../src/stationapp/ui/main_window.py#L691)
 
 ### `stationapp.ui.widgets.jig_slot_grid`
 
@@ -2203,62 +2214,68 @@ File: [src/stationapp/ui/widgets/production_panel.py](../src/stationapp/ui/widge
 
 > Guided operator production panel.
 
-- **class [`StepRail`](../src/stationapp/ui/widgets/production_panel.py#L127)** (QWidget) — Horizontal workflow indicator highlighting the active step.
-  - [`__init__(parent=…) -> None`](../src/stationapp/ui/widgets/production_panel.py#L130)
-  - [`set_step(active, *, stock_only, blocked) -> None`](../src/stationapp/ui/widgets/production_panel.py#L146)
-  - [`active_step() -> str`](../src/stationapp/ui/widgets/production_panel.py#L170)
-- **class [`ProductionPanel`](../src/stationapp/ui/widgets/production_panel.py#L174)** (QWidget) — Operator-facing production workflow.
-  - [`__init__(*, controller, readiness, operations, jig_grid, station_id, default_stock_firmware=…, default_pricol_firmware=…, simulation=…, access=…, settings_service=…, scan_debounce_ms=…, auto_recheck_ms=…, batch_codes=…, batch_lists=…, parent=…) -> None`](../src/stationapp/ui/widgets/production_panel.py#L183)
-  - [`_build(stock_fw, pricol_fw) -> None`](../src/stationapp/ui/widgets/production_panel.py#L270)
-  - [`_build_setup(stock_fw, pricol_fw) -> QGroupBox`](../src/stationapp/ui/widgets/production_panel.py#L367)
-  - [`_file_row(default) -> tuple[QLineEdit, QWidget]`](../src/stationapp/ui/widgets/production_panel.py#L442)
-  - [`selected_mode() -> ProgrammingMode`](../src/stationapp/ui/widgets/production_panel.py#L465)
-  - [`selected_slots() -> tuple[int, ...]`](../src/stationapp/ui/widgets/production_panel.py#L469)
-  - [`_on_setup_changed() -> None`](../src/stationapp/ui/widgets/production_panel.py#L472)
-  - [`refresh_readiness() -> None`](../src/stationapp/ui/widgets/production_panel.py#L478) — Re-check READY soon, e.g. after the station's hold changed.
-  - [`check_station(*, top_up=…) -> None`](../src/stationapp/ui/widgets/production_panel.py#L484) — Evaluate READY on a worker; asks the box for MAC blocks if top_up.
-  - [`_on_readiness(report) -> None`](../src/stationapp/ui/widgets/production_panel.py#L517)
-  - [`_slot_reason(report, number) -> str`](../src/stationapp/ui/widgets/production_panel.py#L559)
-  - [`_on_readiness_result(result) -> None`](../src/stationapp/ui/widgets/production_panel.py#L567)
-  - [`_on_readiness_failure(failure) -> None`](../src/stationapp/ui/widgets/production_panel.py#L571)
-  - [`shutdown() -> None`](../src/stationapp/ui/widgets/production_panel.py#L575) — Stop background checks before the panel goes away.
-  - [`_on_readiness_failed(message) -> None`](../src/stationapp/ui/widgets/production_panel.py#L581)
-  - [`_on_readiness_finished(_operation_id) -> None`](../src/stationapp/ui/widgets/production_panel.py#L586)
-  - [`_idle() -> bool`](../src/stationapp/ui/widgets/production_panel.py#L595)
-  - [`_schedule_auto_recheck() -> None`](../src/stationapp/ui/widgets/production_panel.py#L598) — Keep re-checking while NOT READY between trays; stop once READY.
-  - [`_auto_recheck() -> None`](../src/stationapp/ui/widgets/production_panel.py#L605)
-  - [`_on_primary() -> None`](../src/stationapp/ui/widgets/production_panel.py#L615)
-  - [`_start_batch() -> None`](../src/stationapp/ui/widgets/production_panel.py#L631)
-  - [`_on_batch_code() -> None`](../src/stationapp/ui/widgets/production_panel.py#L654) — Enter the starting series, or (Supervisor) start a new one.
-  - [`_on_batch_code_completed(code) -> None`](../src/stationapp/ui/widgets/production_panel.py#L703) — A Batch/Lot is full: offer to print its MAC ID list.
-  - [`_render_batch_code(*, tray_active) -> str | None`](../src/stationapp/ui/widgets/production_panel.py#L715) — Show the running Batch Code; returns why a tray may not start.
-  - [`_release_batch() -> None`](../src/stationapp/ui/widgets/production_panel.py#L742)
-  - [`_run_advance() -> None`](../src/stationapp/ui/widgets/production_panel.py#L752)
-  - [`_on_scan_rejected(raw) -> None`](../src/stationapp/ui/widgets/production_panel.py#L766)
-  - [`_on_scan_code(text) -> None`](../src/stationapp/ui/widgets/production_panel.py#L772)
-  - [`_on_restart() -> None`](../src/stationapp/ui/widgets/production_panel.py#L787)
-  - [`_busy(snapshot) -> bool`](../src/stationapp/ui/widgets/production_panel.py#L819) — A production step or a slot retry is running.
-  - [`_on_slot_retry(number) -> None`](../src/stationapp/ui/widgets/production_panel.py#L823) — RETRY on a failed slot: repeat its failed step on that slot only, while the rest of the tray waits. The controller re-checks that nothing else runs and that the tray still waits at the next step.
-  - [`_on_retry_failed() -> None`](../src/stationapp/ui/widgets/production_panel.py#L859) — RETRY FAILED: repeat, together, the failed step of every slot that may be retried now. Modules that passed keep waiting. The controller re-checks that nothing else runs.
-  - [`_on_operation_removed(operation_id) -> None`](../src/stationapp/ui/widgets/production_panel.py#L899)
-  - [`_restart(supervisor) -> None`](../src/stationapp/ui/widgets/production_panel.py#L906)
-  - [`_on_access_changed() -> None`](../src/stationapp/ui/widgets/production_panel.py#L920)
-  - [`_on_abort() -> None`](../src/stationapp/ui/widgets/production_panel.py#L925)
-  - [`_schedule_render() -> None`](../src/stationapp/ui/widgets/production_panel.py#L959)
-  - [`render() -> None`](../src/stationapp/ui/widgets/production_panel.py#L965)
-  - [`_render_setup(snapshot) -> None`](../src/stationapp/ui/widgets/production_panel.py#L1042)
-  - [`set_supervisor_view(supervisor) -> None`](../src/stationapp/ui/widgets/production_panel.py#L1089)
-  - [`supervisor_view() -> bool`](../src/stationapp/ui/widgets/production_panel.py#L1094)
-  - [`_slot_enabled(number) -> bool`](../src/stationapp/ui/widgets/production_panel.py#L1097)
-  - [`_lock_settings_controls() -> None`](../src/stationapp/ui/widgets/production_panel.py#L1100)
-  - [`_apply_settings() -> None`](../src/stationapp/ui/widgets/production_panel.py#L1109)
-  - [`_on_settings_changed() -> None`](../src/stationapp/ui/widgets/production_panel.py#L1121)
-  - [`_on_slot_clicked(number) -> None`](../src/stationapp/ui/widgets/production_panel.py#L1127)
-  - [`_render_load_grid() -> None`](../src/stationapp/ui/widgets/production_panel.py#L1135)
-  - [`_set_banner(headline, instruction, colour) -> None`](../src/stationapp/ui/widgets/production_panel.py#L1152)
-  - [`_action_error(message) -> None`](../src/stationapp/ui/widgets/production_panel.py#L1162)
-  - [`_current_error(snapshot) -> str | None`](../src/stationapp/ui/widgets/production_panel.py#L1168)
-  - [`_show_error(message) -> None`](../src/stationapp/ui/widgets/production_panel.py#L1174)
+- **class [`StepRail`](../src/stationapp/ui/widgets/production_panel.py#L133)** (QWidget) — Horizontal workflow indicator highlighting the active step.
+  - [`__init__(parent=…) -> None`](../src/stationapp/ui/widgets/production_panel.py#L136)
+  - [`set_step(active, *, stock_only, blocked) -> None`](../src/stationapp/ui/widgets/production_panel.py#L152)
+  - [`active_step() -> str`](../src/stationapp/ui/widgets/production_panel.py#L176)
+- **class [`ProductionPanel`](../src/stationapp/ui/widgets/production_panel.py#L180)** (QWidget) — Operator-facing production workflow.
+  - [`__init__(*, controller, readiness, operations, jig_grid, station_id, default_stock_firmware=…, default_pricol_firmware=…, simulation=…, access=…, settings_service=…, scan_debounce_ms=…, auto_recheck_ms=…, batch_codes=…, batch_lists=…, box_reports=…, report_wait_seconds=…, parent=…) -> None`](../src/stationapp/ui/widgets/production_panel.py#L189)
+  - [`_build(stock_fw, pricol_fw) -> None`](../src/stationapp/ui/widgets/production_panel.py#L281)
+  - [`_build_setup(stock_fw, pricol_fw) -> QGroupBox`](../src/stationapp/ui/widgets/production_panel.py#L385)
+  - [`_file_row(default) -> tuple[QLineEdit, QWidget]`](../src/stationapp/ui/widgets/production_panel.py#L460)
+  - [`selected_mode() -> ProgrammingMode`](../src/stationapp/ui/widgets/production_panel.py#L483)
+  - [`selected_slots() -> tuple[int, ...]`](../src/stationapp/ui/widgets/production_panel.py#L487)
+  - [`_on_setup_changed() -> None`](../src/stationapp/ui/widgets/production_panel.py#L490)
+  - [`refresh_readiness() -> None`](../src/stationapp/ui/widgets/production_panel.py#L496) — Re-check READY soon, e.g. after the station's hold changed.
+  - [`check_station(*, top_up=…) -> None`](../src/stationapp/ui/widgets/production_panel.py#L502) — Evaluate READY on a worker; asks the box for MAC blocks if top_up.
+  - [`_on_readiness(report) -> None`](../src/stationapp/ui/widgets/production_panel.py#L535)
+  - [`_slot_reason(report, number) -> str`](../src/stationapp/ui/widgets/production_panel.py#L577)
+  - [`_on_readiness_result(result) -> None`](../src/stationapp/ui/widgets/production_panel.py#L585)
+  - [`_on_readiness_failure(failure) -> None`](../src/stationapp/ui/widgets/production_panel.py#L589)
+  - [`shutdown() -> None`](../src/stationapp/ui/widgets/production_panel.py#L593) — Stop background checks before the panel goes away.
+  - [`_on_readiness_failed(message) -> None`](../src/stationapp/ui/widgets/production_panel.py#L599)
+  - [`_on_readiness_finished(_operation_id) -> None`](../src/stationapp/ui/widgets/production_panel.py#L604)
+  - [`_idle() -> bool`](../src/stationapp/ui/widgets/production_panel.py#L613)
+  - [`_schedule_auto_recheck() -> None`](../src/stationapp/ui/widgets/production_panel.py#L616) — Keep re-checking while NOT READY between trays; stop once READY.
+  - [`_auto_recheck() -> None`](../src/stationapp/ui/widgets/production_panel.py#L623)
+  - [`_on_primary() -> None`](../src/stationapp/ui/widgets/production_panel.py#L633)
+  - [`_start_batch() -> None`](../src/stationapp/ui/widgets/production_panel.py#L655)
+  - [`_on_batch_code() -> None`](../src/stationapp/ui/widgets/production_panel.py#L679) — Enter the starting series, or (Supervisor) start a new one.
+  - [`_on_batch_code_completed(code) -> None`](../src/stationapp/ui/widgets/production_panel.py#L728) — A Batch/Lot is full: offer to print its MAC ID list.
+  - [`_render_batch_code(*, tray_active) -> str | None`](../src/stationapp/ui/widgets/production_panel.py#L740) — Show the running Batch Code; returns why a tray may not start.
+  - [`_release_batch() -> None`](../src/stationapp/ui/widgets/production_panel.py#L767)
+  - [`_run_advance() -> None`](../src/stationapp/ui/widgets/production_panel.py#L777)
+  - [`_on_scan_rejected(raw) -> None`](../src/stationapp/ui/widgets/production_panel.py#L791)
+  - [`_on_scan_code(text) -> None`](../src/stationapp/ui/widgets/production_panel.py#L797)
+  - [`_complete_tray() -> None`](../src/stationapp/ui/widgets/production_panel.py#L819) — Commit the tray, report it to the box and wait for the answer (up to report_wait_seconds), then go straight back to START.
+  - [`_on_tray_completed(result) -> None`](../src/stationapp/ui/widgets/production_panel.py#L845)
+  - [`_on_tray_complete_failed(_failure) -> None`](../src/stationapp/ui/widgets/production_panel.py#L855)
+  - [`_set_tray_report(text, colour=…) -> None`](../src/stationapp/ui/widgets/production_panel.py#L861)
+  - [`_on_restart() -> None`](../src/stationapp/ui/widgets/production_panel.py#L870)
+  - [`_busy(snapshot) -> bool`](../src/stationapp/ui/widgets/production_panel.py#L902) — A production step or a slot retry is running.
+  - [`_on_slot_retry(number) -> None`](../src/stationapp/ui/widgets/production_panel.py#L906) — RETRY on a failed slot: repeat its failed step on that slot only, while the rest of the tray waits. The controller re-checks that nothing else runs and that the tray still waits at the next step.
+  - [`_on_retry_failed() -> None`](../src/stationapp/ui/widgets/production_panel.py#L942) — RETRY FAILED: repeat, together, the failed step of every slot that may be retried now. Modules that passed keep waiting. The controller re-checks that nothing else runs.
+  - [`_on_operation_removed(operation_id) -> None`](../src/stationapp/ui/widgets/production_panel.py#L982)
+  - [`_restart(supervisor) -> None`](../src/stationapp/ui/widgets/production_panel.py#L989)
+  - [`_on_access_changed() -> None`](../src/stationapp/ui/widgets/production_panel.py#L1003)
+  - [`_on_abort() -> None`](../src/stationapp/ui/widgets/production_panel.py#L1008)
+  - [`_schedule_render() -> None`](../src/stationapp/ui/widgets/production_panel.py#L1042)
+  - [`render() -> None`](../src/stationapp/ui/widgets/production_panel.py#L1048)
+  - [`_render_setup(snapshot) -> None`](../src/stationapp/ui/widgets/production_panel.py#L1131)
+  - [`set_supervisor_view(supervisor) -> None`](../src/stationapp/ui/widgets/production_panel.py#L1178)
+  - [`supervisor_view() -> bool`](../src/stationapp/ui/widgets/production_panel.py#L1183)
+  - [`_slot_enabled(number) -> bool`](../src/stationapp/ui/widgets/production_panel.py#L1186)
+  - [`_lock_settings_controls() -> None`](../src/stationapp/ui/widgets/production_panel.py#L1189)
+  - [`_apply_settings() -> None`](../src/stationapp/ui/widgets/production_panel.py#L1198)
+  - [`_on_settings_changed() -> None`](../src/stationapp/ui/widgets/production_panel.py#L1210)
+  - [`_on_slot_clicked(number) -> None`](../src/stationapp/ui/widgets/production_panel.py#L1216)
+  - [`_render_load_grid() -> None`](../src/stationapp/ui/widgets/production_panel.py#L1224)
+  - [`_set_banner(headline, instruction, colour) -> None`](../src/stationapp/ui/widgets/production_panel.py#L1241)
+  - [`_action_error(message) -> None`](../src/stationapp/ui/widgets/production_panel.py#L1251)
+  - [`_current_error(snapshot) -> str | None`](../src/stationapp/ui/widgets/production_panel.py#L1257)
+  - [`_show_error(message) -> None`](../src/stationapp/ui/widgets/production_panel.py#L1263)
+- **class [`_TrayReport`](../src/stationapp/ui/widgets/production_panel.py#L1273)**
+- [`describe_tray_report(box, run, wait_seconds=…) -> tuple[str, str]`](../src/stationapp/ui/widgets/production_panel.py#L1278) — (text, colour) of a finished tray's report, shown with START.
 
 ### `stationapp.ui.widgets.production_records_page`
 

@@ -9,6 +9,7 @@ WorkflowService projection. The controller re-validates every command.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
@@ -39,6 +40,7 @@ from stationapp.concurrency.manager import OperationManager
 from stationapp.domain.batch import BatchState, ProgrammingMode, RetryStep
 from stationapp.domain.users import AccessError
 from stationapp.services.health import Severity
+from stationapp.services.box_reporting import ReportRun
 from stationapp.services.production import ProductionController, ProductionError, ProductionSnapshot
 from stationapp.services.readiness import ReadinessReport, StationReadinessService
 from stationapp.services.access import StationAccessService
@@ -58,6 +60,10 @@ PRODUCTION_OPERATIONS = (ADVANCE_OPERATION, RETRY_OPERATION)
 READINESS_OPERATION = "station-readiness"
 # Interval of the automatic READY re-check while the station is NOT READY.
 AUTO_RECHECK_MS = 10_000
+# Longest wait for the box's answer to a finished tray (the SDK retries an
+# unreachable box for about 20 s). After it the tray stays queued, goes out
+# on its own, and the next tray may start.
+REPORT_WAIT_SECONDS = 25.0
 
 BLUE = "#1d4ed8"
 GREEN = "#166534"
@@ -180,9 +186,14 @@ class ProductionPanel(QWidget):
     _batch_code_changed = pyqtSignal()
     _batch_code_completed = pyqtSignal(str)
 
-    def __init__(self, *, controller: ProductionController, readiness: StationReadinessService, operations: OperationManager, jig_grid: JigSlotGrid, station_id: str, default_stock_firmware: Path | None = None, default_pricol_firmware: Path | None = None, simulation: bool = False, access: StationAccessService | None = None, settings_service=None, scan_debounce_ms: int = 2000, auto_recheck_ms: int = AUTO_RECHECK_MS, batch_codes=None, batch_lists=None, parent: QWidget | None = None) -> None:
+    def __init__(self, *, controller: ProductionController, readiness: StationReadinessService, operations: OperationManager, jig_grid: JigSlotGrid, station_id: str, default_stock_firmware: Path | None = None, default_pricol_firmware: Path | None = None, simulation: bool = False, access: StationAccessService | None = None, settings_service=None, scan_debounce_ms: int = 2000, auto_recheck_ms: int = AUTO_RECHECK_MS, batch_codes=None, batch_lists=None, box_reports=None, report_wait_seconds: float = REPORT_WAIT_SECONDS, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._controller = controller
+        # BoxReportScheduler: a finished tray is reported at once and the
+        # panel waits for the box's answer before showing START again.
+        self._box_reports = box_reports
+        self._report_wait_seconds = report_wait_seconds
+        self._completing = False
         self._batch_codes = batch_codes
         # BatchMacListService: the MAC ID list printed when a code is complete.
         self._batch_lists = batch_lists
@@ -309,6 +320,13 @@ class ProductionPanel(QWidget):
         self.error_label.setStyleSheet(f"color: {RED}; font-weight: 600;")
         self.error_label.hide()
         layout.addWidget(self.error_label)
+
+        # Outcome of the last tray's report to the box; stays until the
+        # next tray starts.
+        self.tray_report_label = QLabel("")
+        self.tray_report_label.setWordWrap(True)
+        self.tray_report_label.hide()
+        layout.addWidget(self.tray_report_label)
 
         actions = QHBoxLayout()
         self.primary_button = QPushButton("START")
@@ -626,6 +644,12 @@ class ProductionPanel(QWidget):
             self._release_batch()
             return
 
+        if workflow.batch_state is BatchState.QR_BOUND:
+            # Normally automatic after the last scan; this is the retry
+            # after e.g. a Batch Code problem.
+            self._complete_tray()
+            return
+
         self._run_advance()
 
     def _start_batch(self) -> None:
@@ -649,6 +673,7 @@ class ProductionPanel(QWidget):
         except ProductionError as exc:
             self._action_error(str(exc))
             return
+        self._set_tray_report(None)
         self.render()
 
     def _on_batch_code(self) -> None:
@@ -782,7 +807,65 @@ class ProductionPanel(QWidget):
             return
         logger.info("QR bound | slot=%s", slot)
         self._local_error = None
+        snapshot = self._controller.snapshot()
+        if snapshot.workflow is not None and snapshot.workflow.batch_state is BatchState.QR_BOUND:
+            # Last QR scanned: commit and report the tray without a button.
+            self._complete_tray()
+            return
         self.render()
+
+    # -- finished tray: commit, report, back to START ------------------------
+
+    def _complete_tray(self) -> None:
+        """Commit the tray, report it to the box and wait for the answer
+        (up to report_wait_seconds), then go straight back to START."""
+        controller, reports, wait = self._controller, self._box_reports, self._report_wait_seconds
+
+        def operation(_operation_id, token, _progress):
+            controller.advance(token)       # commit; the commit listener sends the report
+            if reports is None or not reports.service.configured:
+                return _TrayReport(box=False, run=None)
+            return _TrayReport(box=True, run=reports.wait_for_report(wait))
+
+        def configure(worker) -> None:
+            worker.succeeded.connect(self._on_tray_completed)
+            worker.failed.connect(self._on_tray_complete_failed)
+
+        try:
+            self._operations.start(operation, operation_id=ADVANCE_OPERATION, configure=configure)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Could not complete the tray")
+            self._action_error(f"Could not complete the tray: {exc}")
+            return
+        self._completing = True
+        logger.info("All QRs scanned - completing the tray and reporting it to the box")
+        self.primary_button.setEnabled(False)
+        self.render()
+
+    def _on_tray_completed(self, result) -> None:
+        self._completing = False
+        if self._shut_down:
+            return
+        report: _TrayReport = result.value
+        text, colour = describe_tray_report(report.box, report.run, self._report_wait_seconds)
+        logger.info("Tray finished | %s", text)
+        self._set_tray_report(text, colour)
+        self._release_batch()
+
+    def _on_tray_complete_failed(self, _failure) -> None:
+        # The tray is not committed (the controller shows why); COMPLETE
+        # BATCH stays available to try again.
+        self._completing = False
+        self._schedule_render()
+
+    def _set_tray_report(self, text: str | None, colour: str = GREEN) -> None:
+        if not text:
+            self.tray_report_label.clear()
+            self.tray_report_label.hide()
+            return
+        self.tray_report_label.setText(text)
+        self.tray_report_label.setStyleSheet(f"color: {colour}; font-weight: 700; font-size: 15px;")
+        self.tray_report_label.show()
 
     def _on_restart(self) -> None:
         snapshot = self._controller.snapshot()
@@ -995,6 +1078,12 @@ class ProductionPanel(QWidget):
             instruction = (instruction or "") + f"  (Tray restarted {snapshot.restarts}x: the MAC addresses are unchanged.)"
         if self._restart_request is not None:
             headline, instruction = "STOPPING...", "The running step is being stopped; then the tray starts again from the first step."
+        elif self._completing:
+            headline = "REPORTING TRAY TO BOX..."
+            instruction = (
+                "All QRs are scanned. The tray is saved and sent to the box; START appears as soon as the box answers "
+                f"(at most {int(self._report_wait_seconds)} s)."
+            )
         self._set_banner(
             headline,
             instruction,
@@ -1179,3 +1268,33 @@ class ProductionPanel(QWidget):
             self.error_label.clear()
             self.error_label.hide()
 
+
+@dataclass(frozen=True, slots=True)
+class _TrayReport:
+    box: bool                       # a box is configured
+    run: ReportRun | None           # None: no answer within the wait
+
+
+def describe_tray_report(box: bool, run: ReportRun | None, wait_seconds: float = REPORT_WAIT_SECONDS) -> tuple[str, str]:
+    """(text, colour) of a finished tray's report, shown with START."""
+    if not box:
+        return "Tray complete and saved.", GREEN
+    if run is None:
+        return (
+            f"Tray complete. The box did not answer within {int(wait_seconds)} s; the tray is queued "
+            "and is sent automatically. You may start the next tray.", AMBER,
+        )
+    if run.held:
+        return "Tray complete but NOT reported: the station is on hold for a Batch Code. A Supervisor must clear the hold.", RED
+    if run.login_required:
+        return "Tray complete and queued: the box session has ended. Log in again to send it.", AMBER
+    if not run.success:
+        return f"Tray complete and queued ({run.detail}). It is sent automatically when the box answers.", AMBER
+    if run.rejected:
+        return (
+            f"The box REJECTED {run.rejected} module(s); the station is on hold. "
+            "Keep those modules apart - the hold screen shows which ones and the earlier module.", RED,
+        )
+    if not run.modules:
+        return "Tray complete; nothing to report to the box.", GREEN
+    return f"Tray reported to the box: {run.modules} module(s) recorded.", GREEN

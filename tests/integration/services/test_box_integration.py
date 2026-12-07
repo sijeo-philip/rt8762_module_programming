@@ -977,3 +977,74 @@ def test_scheduler_does_not_retry_while_held_for_a_batch_code(station):
     scheduler.request("TRAY")
     scheduler.wait(5)
     assert scheduler.last_report.held and scheduler._timer is None
+
+
+# ---------------------------------------------------------------------------
+# Tracing a repeated QR or MAC to the earlier module ("N modules back")
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+def test_qr_scanned_again_names_the_earlier_module_and_how_many_modules_back(station):
+    from stationapp.services.box_reporting import modules_of
+
+    station["blocks"].ensure(MacPurpose.STOCK_RF_TEST)
+    login_operator(station)
+    reports = station["reports"]
+    controller = controller_for(station, qr_reuse=reports)
+
+    first = run_tray(controller, ProgrammingMode.STOCK_ONLY, (1, 2), "RW")      # RW01, RW02
+    run_tray(controller, ProgrammingMode.STOCK_ONLY, (1, 2, 3), "MID")           # 3 more modules
+    assert reports.report("TEST").success
+
+    batch = start_tray(controller, ProgrammingMode.STOCK_ONLY, (1, 2))
+    controller.scan_qr("NEW01")
+    with pytest.raises(ProductionError, match="6 modules back"):
+        # after RW01: RW02, MID01-03, NEW01 and this module = 6
+        controller.scan_qr("RW01")
+    previous = reports.hold().reused_qrs[0].previous
+    assert f"batch {first.batch_id}, slot 1" in previous
+    assert f"MAC {first.slots[1].stock_mac.compact}" in previous and "Batch Code TST01" in previous
+
+    reports.clear_hold(*ADMIN)
+    controller.scan_qr("RW01")                                  # the tray completes
+    controller.advance()
+    assert batch.state is BatchState.UPLOAD_PENDING
+
+    # The re-worked module's box note carries the trace.
+    with station["factory"]() as session:
+        row = session.scalar(select(OutboxModel).where(OutboxModel.aggregate_id == batch.batch_id))
+        notes = {slot: module.note for slot, module in modules_of(row.payload)}
+    assert notes[1] is None
+    assert notes[2].startswith("Re-worked module; previously bound at this station") and "6 modules back" in notes[2]
+    assert reports.report("TEST").success
+
+
+@pytest.mark.integration
+def test_duplicate_mac_rejected_by_the_box_is_traced_to_the_earlier_module(station):
+    import copy
+
+    station["blocks"].ensure(MacPurpose.STOCK_RF_TEST)
+    login_operator(station)
+    reports = station["reports"]
+    controller = controller_for(station)
+
+    first = run_tray(controller, ProgrammingMode.STOCK_ONLY, (1,), "DUP")
+    assert reports.report("TEST").success
+    second = run_tray(controller, ProgrammingMode.STOCK_ONLY, (1, 2), "LATE")
+    # Slot 2 of the later tray carries the earlier module's address.
+    with station["factory"]() as session:
+        row = session.scalar(select(OutboxModel).where(OutboxModel.aggregate_id == second.batch_id))
+        payload = copy.deepcopy(row.payload)
+        payload["slots"][1]["stock_mac"] = str(first.slots[1].stock_mac)
+        row.payload = payload
+        session.commit()
+
+    run = reports.report("TEST")
+    assert run.success and run.rejected == 1
+
+    rejected = reports.hold().rejected[0]
+    assert rejected.qr == "LATE02" and rejected.reason == "duplicate"
+    assert rejected.trace.startswith("QR DUP01 (2 modules back on this station)")
+    assert f"tray {first.batch_id}, slot 1" in rejected.trace
+    assert "Earlier module with this address: QR DUP01" in rejected.words

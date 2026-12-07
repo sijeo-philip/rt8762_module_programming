@@ -245,13 +245,28 @@ class SqlProductionStore:
     def module_qr_in_use(self, module_qr: str) -> bool:
         return self.module_qr_owner(module_qr) is not None
 
-    def module_qr_owner(self, module_qr: str, *, ignore_batch: str | None = None) -> str | None:
-        """Where the QR is already used on this station. ignore_batch:
-        a binding in this batch (before a restart) does not count."""
+    def module_qr_owner(self, module_qr: str, *, ignore_batch: str | None = None, scanned_in_tray: int = 0) -> str | None:
+        """Where the QR is already used on this station, with the earlier
+        module's MAC, Batch Code and how many modules back it was.
+        ignore_batch: a binding in this batch (before a restart) does not
+        count. scanned_in_tray: modules already scanned in this tray."""
         from stationapp.data.sync_repository import module_qr_owner
 
         with self._session_factory() as session:
-            return module_qr_owner(session, module_qr.strip(), ignore_batch=ignore_batch)
+            return module_qr_owner(session, module_qr.strip(), ignore_batch=ignore_batch, scanned_in_tray=scanned_in_tray)
+
+    def rework_notes(self, batch_id: str) -> dict[int, str]:
+        """slot -> where each re-worked module of this tray was bound
+        before (the supervisor-approved repeated QR), for the box note."""
+        from stationapp.data.sync_repository import REWORK_PREFIX
+
+        with self._session_factory() as session:
+            rows = session.scalars(select(ModuleQrRegistryModel).where(ModuleQrRegistryModel.batch_id == batch_id))
+            return {
+                row.slot_number: row.conflict_detail
+                for row in rows
+                if row.slot_number is not None and row.conflict_detail and row.conflict_detail.startswith(REWORK_PREFIX)
+            }
 
     def bind_module_qr(self, batch: Batch, events: Iterable[ManufacturingEvent], *, module_qr: str, slot_number: int, server_status: str, rework_of: str | None = None) -> None:
         """Persist a QR binding and its registry entry in one transaction.

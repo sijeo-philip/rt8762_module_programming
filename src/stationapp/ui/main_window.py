@@ -302,6 +302,7 @@ class MainWindow(QMainWindow):
             scan_debounce_ms=context.settings.qr_debounce_ms,
             batch_codes=context.batch_codes,
             batch_lists=context.batch_lists,
+            box_reports=context.box_reports,
             parent=self,
         )
         if context.recovered_macs:

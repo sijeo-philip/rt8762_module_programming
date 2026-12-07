@@ -579,7 +579,7 @@ class ProductionController:
             if not self._qr_pattern.fullmatch(qr):
                 raise ProductionError(f"Invalid QR data: {qr!r}")
 
-            owner = self._qr_owner(qr, batch.batch_id)
+            owner = self._qr_owner(qr, batch)
             rework_of = None
             if owner is not None and not any(slot.module_qr == qr for slot in batch.slots.values()) and self._qr_reuse is not None:
                 # Same QR, new MAC: a re-worked module, or a wrong label.
@@ -636,11 +636,13 @@ class ProductionController:
             records.append(record)
         return tuple(records)
 
-    def _qr_owner(self, qr: str, batch_id: str) -> str | None:
+    def _qr_owner(self, qr: str, batch: Batch) -> str | None:
         lookup = getattr(self._store, "module_qr_owner", None)
         if lookup is not None:
             # A QR bound in this tray before a restart is not reused.
-            return lookup(qr, ignore_batch=batch_id)
+            # The scanned count places the earlier module "N modules back".
+            scanned = sum(1 for slot in batch.slots.values() if slot.module_qr)
+            return lookup(qr, ignore_batch=batch.batch_id, scanned_in_tray=scanned)
         return "another module" if self._store.module_qr_in_use(qr) else None
 
     def add_commit_listener(self, callback: Callable[[Batch], None]) -> None:
@@ -1550,7 +1552,8 @@ class ProductionController:
         events.append(self._event(batch, EventType.BATCH_COMMITTED, **committed))
         batch.queue_upload()
         events.append(self._event(batch, EventType.UPLOAD_QUEUED))
-        record = build_batch_record(batch, batch_codes=codes)
+        notes = getattr(self._store, "rework_notes", None)
+        record = build_batch_record(batch, batch_codes=codes, notes=notes(batch.batch_id) if notes is not None else None)
         if code_state is None:
             self._store.save_and_enqueue(batch, events, record)
         else:
@@ -1708,12 +1711,15 @@ def _firmware_identity(path: Path | None) -> dict[str, str] | None:
     return {"path": str(path), "sha256": digest.hexdigest()}
 
 
-def build_batch_record(batch: Batch, *, batch_codes: Mapping[int, str] | None = None) -> dict[str, Any]:
+def build_batch_record(batch: Batch, *, batch_codes: Mapping[int, str] | None = None, notes: Mapping[int, str] | None = None) -> dict[str, Any]:
     """Self-contained upload record preserving original identity and time.
 
     batch_codes: each module's Batch Code (slot -> code), reported to
-    the box as the module's batch_id."""
+    the box as the module's batch_id.
+    notes: slot -> text for the module's box note (e.g. a re-worked
+    module: where its QR was bound before, and how many modules back)."""
     batch_codes = batch_codes or {}
+    notes = notes or {}
     slots = []
     for slot in batch.ordered_slots:
         rf = slot.golden_rf_result
@@ -1732,6 +1738,7 @@ def build_batch_record(batch: Batch, *, batch_codes: Mapping[int, str] | None = 
             "pricol_dfu_passed": slot.functional.pricol_dfu_passed,
             "hold_reason": slot.hold_reason,
             "batch_code": batch_codes.get(slot.number),
+            "note": notes.get(slot.number),
         })
 
     return {

@@ -374,9 +374,10 @@ class WorkflowService:
                 action=OperatorAction.COMPLETE_BATCH,
                 headline="FINAL VALIDATION",
                 instruction=(
-                    "All eligible modules are scanned. Review the "
-                    "slot results, then press COMPLETE BATCH to "
-                    "commit the records and queue them for upload."
+                    "All eligible modules are scanned. The tray is "
+                    "completed and reported to the box automatically; "
+                    "if it stopped with a message, fix the cause and "
+                    "press COMPLETE BATCH to try again."
                 ),
                 allow_start_button=True,
                 button_label="COMPLETE BATCH",

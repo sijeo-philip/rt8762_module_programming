@@ -148,19 +148,12 @@ def test_operator_runs_stock_only_batch_end_to_end(panel, qtbot):
         # The double read is discarded silently: no "Duplicate QR" error.
         assert widget.error_label.text() == ""
 
-    assert batch.state is BatchState.QR_BOUND
-    qtbot.waitUntil(lambda: widget.primary_button.text() == "COMPLETE BATCH", timeout=5_000)
-
-    widget.primary_button.click()
-    qtbot.waitUntil(lambda: widget.primary_button.text() == "PREPARE NEXT BATCH", timeout=5_000)
-
+    # The last scan completes the tray by itself: no COMPLETE BATCH or
+    # PREPARE NEXT BATCH press, straight back to START.
+    qtbot.waitUntil(lambda: controller.batch is None, timeout=5_000)
     assert batch.state is BatchState.UPLOAD_PENDING
-    assert widget._jig_grid.cards[2].status_label.text() == "EMPTY"
-    assert widget._jig_grid.cards[1].status_label.text() == "QR BOUND"
-
-    widget.primary_button.click()
-    assert controller.batch is None
     assert widget.primary_button.text() == "START"
+    assert widget.tray_report_label.text() == "Tray complete and saved."
 
 
 @pytest.mark.unit
@@ -225,7 +218,9 @@ def test_restart_tray_during_qr_scanning_keeps_the_mac(panel, qtbot, monkeypatch
     qtbot.waitUntil(widget.qr_input.isEnabled, timeout=5_000)
     qtbot.keyClicks(widget.qr_input, "1A2B1001")
     qtbot.keyClick(widget.qr_input, "\r")
-    assert batch.state is BatchState.QR_BOUND
+    qtbot.waitUntil(lambda: controller.batch is None, timeout=5_000)
+    assert batch.state is BatchState.UPLOAD_PENDING
+    assert batch.slots[1].stock_mac == mac
 
 
 @pytest.mark.unit
@@ -369,3 +364,68 @@ def test_chip_erase_box_is_passed_to_the_tray(panel, qtbot, monkeypatch, ticked)
     start_one_slot_stock_only(widget, controller, qtbot)
 
     assert seen["chip_erase"] is ticked
+
+
+class _BoxAnswer:
+    """Stands in for BoxReportScheduler: the box's answer to the tray."""
+
+    def __init__(self, run) -> None:
+        self.run = run
+        self.service = type("Service", (), {"configured": True})()
+        self.waited: float | None = None
+
+    def wait_for_report(self, timeout: float):
+        self.waited = timeout
+        return self.run
+
+
+def finish_one_slot_tray(widget, controller, qtbot):
+    start_one_slot_stock_only(widget, controller, qtbot)
+    batch = controller.batch
+    press_until(qtbot, widget, controller, BatchState.QR_SCANNING)
+    qtbot.waitUntil(widget.qr_input.isEnabled, timeout=5_000)
+    qtbot.keyClicks(widget.qr_input, "1A2B1001")
+    qtbot.keyClick(widget.qr_input, "\r")
+    qtbot.waitUntil(lambda: controller.batch is None, timeout=5_000)
+    return batch
+
+
+@pytest.mark.unit
+def test_last_scan_reports_the_tray_and_waits_for_the_box(panel, qtbot):
+    from stationapp.services.box_reporting import ReportRun
+
+    widget, controller, _ = panel
+    box = _BoxAnswer(ReportRun("TRAY", True, modules=1, batches=1))
+    widget._box_reports = box
+
+    batch = finish_one_slot_tray(widget, controller, qtbot)
+
+    assert batch.state is BatchState.UPLOAD_PENDING
+    assert box.waited == widget._report_wait_seconds
+    assert widget.primary_button.text() == "START"
+    assert widget.tray_report_label.text() == "Tray reported to the box: 1 module(s) recorded."
+
+
+@pytest.mark.unit
+def test_box_not_answering_queues_the_tray_and_allows_the_next_one(panel, qtbot):
+    widget, controller, _ = panel
+    widget._box_reports = _BoxAnswer(None)          # no answer within the wait
+
+    finish_one_slot_tray(widget, controller, qtbot)
+
+    assert widget.primary_button.text() == "START"
+    assert "did not answer" in widget.tray_report_label.text()
+    assert "sent automatically" in widget.tray_report_label.text()
+
+
+@pytest.mark.unit
+def test_tray_report_texts():
+    from stationapp.services.box_reporting import ReportRun
+    from stationapp.ui.widgets.production_panel import AMBER, GREEN, RED, describe_tray_report
+
+    assert describe_tray_report(True, ReportRun("TRAY", True, modules=2, rejected=1))[1] == RED
+    assert describe_tray_report(True, ReportRun("TRAY", False, held=True))[1] == RED
+    assert describe_tray_report(True, ReportRun("TRAY", False, login_required=True))[1] == AMBER
+    assert describe_tray_report(True, ReportRun("TRAY", False, detail="Box unreachable"))[1] == AMBER
+    assert describe_tray_report(True, ReportRun("TRAY", True, modules=0)) == ("Tray complete; nothing to report to the box.", GREEN)
+    assert describe_tray_report(False, None) == ("Tray complete and saved.", GREEN)

@@ -91,7 +91,7 @@ Each step says who does it:
 | **Block** | A run of MAC addresses the Box gives this station. The station holds a **current** block and, when it runs low, a **reserve** block. |
 | **Programming mode** | **Stock only**: the module gets the Stock firmware and keeps its Stock MAC. **Stock + Pricol**: the module first gets the Stock firmware with a **temporary** MAC for the RF test, then the Pricol firmware with its final **Pricol MAC**. |
 | **Temporary Stock MAC** | In Stock + Pricol mode only: the same short list of addresses (one per slot) used on every batch, only until the Pricol MAC is written. It is never reported to the Box. |
-| **RESTART TRAY** | Starts the batch again from the first step with the same modules and the **same MAC addresses**. Possible at any step until **COMPLETE BATCH** is pressed. |
+| **RESTART TRAY** | Starts the batch again from the first step with the same modules and the **same MAC addresses**. Possible at any step until the last QR is scanned (the tray then completes by itself). |
 | **RETRY FAILED** | Repeats the failed step on **all** failed or NOT DETECTED slots together, while the modules that passed wait for the next step. Press it as many times as needed ([C7](#retry-a-failed-slot)). The station never retries by itself. |
 | **Hold / LINE STOPPED** | The station refuses to continue until a Supervisor checks a problem and clears it with their phone number and PIN ([C10](#c10-line-stopped-holds-operator--supervisor)). |
 
@@ -465,7 +465,7 @@ The line above the error messages shows **Batch Code: S5A01 · 37 of 100 passed*
 3. Check the code in the question and press **Yes**.
 
 **What the station does by itself:**
-- Only **passed** modules are counted, and only when **COMPLETE BATCH** is pressed. Failed modules, aborted batches and restarted attempts are not counted.
+- Only **passed** modules are counted, and only when the tray is completed (after its last QR scan). Failed modules, aborted batches and restarted attempts are not counted.
 - When the threshold is reached, the next passed module gets the next code: `S5A01` → `S5A02`, `S5A09` → `S5A10`, `S5A99` → `S5A100`. This can happen in the middle of a batch: for example the modules in slots 1–2 get `S5A01` and slots 3–8 get `S5A02`. The slot cards do not change; the Box records each module's code.
 - An Operator who takes over later in the same session does **not** enter a code: the station carries on.
 
@@ -515,13 +515,24 @@ A module that fails Pricol programming, Pricol MAC readback, the APP test or the
 | Headline | What you do |
 |---|---|
 | **SCAN MODULE QR** | Scan the QR label of the module in the slot named in the instruction (e.g. *"SLOT 3"*). **Every module is scanned, including failed ones.** For a failed module the instruction says *"Scan the QR on the FAILED module in SLOT n"*: scan it, then keep it apart from the good modules. The station moves on to the next slot by itself. This applies even if every module in the batch failed. |
-| **FINAL VALIDATION** | Check the slot results on screen, then press **COMPLETE BATCH**. |
-| **BATCH COMPLETE** | Remove the modules, then press **PREPARE NEXT BATCH**. Keep **passed** and **failed** modules apart, as the slot colours show. |
+| **REPORTING TRAY TO BOX...** | Nothing to press. After the **last** QR scan the station saves the tray and reports it to the Box by itself, and waits for the Box's answer (at most 25 seconds). |
+| **START** screen again | The tray is finished. A line under the headline says how the report went (see below). Remove the modules, keeping **passed** and **failed** modules apart as the slot colours showed, load the next batch and press **START**. |
+
+**The report line after each tray**
+
+| Line (colour) | Meaning | What you do |
+|---|---|---|
+| *Tray reported to the box: n module(s) recorded.* (green) | The Box has recorded the tray. | Carry on. |
+| *The box did not answer within 25 s; the tray is queued …* or *Tray complete and queued (…)* (amber) | The Box or the network is slow or down. The tray is kept and sent by itself as soon as the Box answers. | Carry on; tell the Supervisor if it keeps happening. |
+| *… the box session has ended. Log in again to send it.* (amber) | Your Box login has expired. | Log in again; the tray is then sent. |
+| *The box REJECTED n module(s); the station is on hold.* (red) | The hold screen opens. | Follow [C10](#c10-line-stopped-holds-operator--supervisor). |
+
+If the tray cannot be completed (for example a Batch Code problem), the reason is shown in red and the button says **COMPLETE BATCH**: fix the cause, then press it to try again.
 
 **About QR scanning**
 - Scan **only the module in the slot that is asked for.**
 - If you scan the same label twice by mistake, the second read is ignored. You do not need to do anything.
-- If the station says **STATION ON HOLD: QR … is already bound at …**, that label is already on a module made at this station: either the module is coming back for re-work, or the label is wrong. Scanning stops. Leave the module in its slot and call the Supervisor ([C10](#c10-line-stopped-holds-operator--supervisor)). After the Supervisor clears the hold, scan the label they tell you to.
+- If the station says **STATION ON HOLD: QR … is already bound at …**, that label is already on a module made at this station. The message names the earlier module: its tray and slot, its MAC, its Batch Code, when it was finished, and **how many modules back** it was made (for example *6 modules back*), so it can be found and set apart. Either the module is coming back for re-work, or the label is wrong. Scanning stops. Leave the module in its slot and call the Supervisor ([C10](#c10-line-stopped-holds-operator--supervisor)). After the Supervisor clears the hold, scan the label they tell you to.
 
 **Failed modules:** a failed slot is shown in red with the step that failed (and, for programming errors, an **ERR** number). The other slots carry on normally. Press **Error codes** in the top bar to see what each ERR number means. Put failed modules in the reject tray, or follow your Supervisor's instructions.
 
@@ -554,7 +565,7 @@ A retried module keeps its MAC address (a NOT DETECTED slot gets an address agai
 
 ### Restart the tray
 
-The **RESTART TRAY** button (next to the main button) is shown from **START** until you press **COMPLETE BATCH**. It sends the whole batch back to the first step (**PREPARE FOR STOCK PROGRAMMING**). Use it when:
+The **RESTART TRAY** button (next to the main button) is shown from **START** until the last QR is scanned. It sends the whole batch back to the first step (**PREPARE FOR STOCK PROGRAMMING**). Use it when:
 - a step was done wrongly, for example the modules were not switched or reset before a button was pressed, and the modules failed because of it;
 - a module's **QR label cannot be read** (damaged, smudged, missing);
 - a slot showed **NOT DETECTED - skipped** and you have re-seated the module, but the batch has already moved on (while the other modules still wait, **RETRY FAILED** is quicker).
@@ -621,8 +632,8 @@ There are three kinds of hold:
 
 | Hold | Why | What the Operator does | What the Supervisor does |
 |---|---|---|---|
-| **Box hold** (window title *"Line stopped by the box"*) | After a report, the Box rejected a module: its MAC is already on another module, or the MAC was never given to this station. A hold can also be set from the Box console. | Take the listed modules out, keep them apart, call the Supervisor. | Read the reason and the list of rejected modules. Make sure they are set apart. What happens to them is decided on the Box console. Then clear the hold. |
-| **QR scanned again** (window title *"Line stopped: QR scanned again"*) | A QR label that is already linked to a module made at this station was scanned again in a new batch. The module would get a **new** MAC under the **same** QR. | Leave the module in its slot. Stop scanning and call the Supervisor. | Check the module. **Re-worked module:** clear the hold and tell the Operator to scan the same QR again. It is then linked to the module's new MAC, and the Box records the module as re-programmed. **Wrong label:** clear the hold, put the correct label on the module, and have that one scanned. |
+| **Box hold** (window title *"Line stopped by the box"*) | After a report, the Box rejected a module: its MAC is already on another module, or the MAC was never given to this station. A hold can also be set from the Box console. | Take the listed modules out, keep them apart, call the Supervisor. | Read the reason and the list of rejected modules. For a MAC already on another module, the list also names the **earlier module made at this station with that MAC** (its QR, tray, slot, Batch Code, and how many modules back), if there is one: find it and set it apart too. Make sure they are set apart. What happens to them is decided on the Box console. Then clear the hold. |
+| **QR scanned again** (window title *"Line stopped: QR scanned again"*) | A QR label that is already linked to a module made at this station was scanned again in a new batch. The module would get a **new** MAC under the **same** QR. | Leave the module in its slot. Stop scanning and call the Supervisor. | Check the module; the hold screen names the earlier module with this QR and how many modules back it was. **Re-worked module:** clear the hold and tell the Operator to scan the same QR again. It is then linked to the module's new MAC, and the Box records the module as re-programmed, with a note naming the earlier module (tray, slot, MAC, Batch Code, how many modules back). **Wrong label:** clear the hold, put the correct label on the module, and have that one scanned. |
 | **Batch Code not accepted** (window title *"Line stopped: Batch Code not accepted"*) | A finished module's Batch Code is missing or not 1 to 64 printable ASCII characters, so it cannot be reported to the Box. Nothing more is reported until it is corrected. | Stop and call the Supervisor. | Type the correct Batch Code for each listed module in **Corrected Batch Code** (or type it once and press **Fill all**), then your phone number and PIN, and press **Correct Batch Codes and clear hold**. The waiting trays are reported straight away. Every correction is recorded with the old and new code. |
 
 **To clear a hold** 🔵

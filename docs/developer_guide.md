@@ -369,13 +369,15 @@ start_batch()
                                                      ▼
    Auto  PRICOLDFU_TESTING ──_functional_stage(dfu=True)──► FUNCTIONAL_TEST_COMPLETE ──► QR_SCANNING
                                                                                           ◄── RETRY FAILED (DFU / RF in Stock only)
-   QR_SCANNING  ──scan_qr() for each module, in slot order──►  QR_BOUND [Op: COMPLETE BATCH]
-                                                                    │ _finalise()
+   QR_SCANNING  ──scan_qr() for each module, in slot order──►  QR_BOUND
+                                                                    │ Auto (panel, after the last scan):
+                                                                    │ _complete_tray() → advance() → _finalise()
+                                                                    ▼  [Op: COMPLETE BATCH only to retry a failure]
+                                   COMMITTED → UPLOAD_PENDING  (outbox row; box report sent at once)
+                                                                    │ panel waits ≤ 25 s for the box's answer,
+                                                                    │ then Auto release_batch()
                                                                     ▼
-                                   COMMITTED → UPLOAD_PENDING  (outbox row; box report follows)
-                                                                    │ [Op: PREPARE NEXT BATCH] release_batch()
-                                                                    ▼
-                                                               (no batch) → READY
+                                                               (no batch) → START
 
 Any state ── abort_batch() ──► ABORTED        Any state ── restart_batch() ──► STOCK_MACS_RESERVED
 ```
@@ -547,7 +549,30 @@ operator presses RUN APP TEST (or RUN DFU TEST)
   (`SqlProductionStore.bind_module_qr`); the registry primary key makes a
   double binding impossible.
 
-### 9.8 COMPLETE BATCH — `_finalise()`
+### 9.8 Completing the tray — `ProductionPanel._complete_tray()` → `_finalise()`
+
+The operator presses neither COMPLETE BATCH nor PREPARE NEXT
+BATCH. `ProductionPanel._on_scan_code()` sees `QR_BOUND` after the last scan
+and calls `_complete_tray()`, which runs on the `production-advance` worker:
+
+```
+_complete_tray()                                     ui/widgets/production_panel.py
+  worker: controller.advance()      → _finalise() (below); its commit listener asks for the TRAY report
+          box_reports.wait_for_report(REPORT_WAIT_SECONDS = 25 s)
+                                     → ReportRun, or None if the box has not answered yet
+  GUI:    describe_tray_report()    → text + colour under the headline (tray_report_label)
+          _release_batch()          → START screen, READY re-check (top-up of blocks)
+  failure (e.g. Batch Code error) → tray stays QR_BOUND; COMPLETE BATCH retries it
+```
+
+The wait is the answer to "proceed only after the box answers": the box's
+`accepted / reprogrammed / rejected / on_hold` comes back before START is shown.
+If the box is unreachable (the SDK retries for about 20 s) the tray stays
+queued, the background retry sends it later, and the next tray may start
+(SDK guide 4.9: never stop the line for the network). A rejection or a box
+hold stops the line through the hold screen.
+
+`_finalise()`:
 
 ```
 _finalise(batch)
@@ -556,7 +581,8 @@ _finalise(batch)
                                a full code moves to the next (S5A01 → S5A02)
   batch.commit(); SLOT_DISPOSITION + BATCH_COMMITTED events
   batch.queue_upload()        UPLOAD_QUEUED event
-  build_batch_record()        self-contained JSON of the tray (MACs, QRs, results, firmware SHA-256)
+  store.rework_notes()         slot → "Re-worked module; previously bound at …" (repeated QR, Supervisor-approved)
+  build_batch_record()        self-contained JSON of the tray (MACs, QRs, results, Batch Codes, notes)
   store.save_and_enqueue()    ONE transaction: batch state + events + outbox row + Batch Code state
   timing.completed()          tray summary in stationapp_timing.log
   batch_codes.codes_completed() → printable MAC list (Excel) for each full code
@@ -618,6 +644,30 @@ one `SLOT_DISPOSITION` event per slot. MAC records keep the status they had,
 so a MAC that may have been written is never handed out again.
 **PREPARE NEXT BATCH** then calls `release_batch()`.
 
+### 10.5 Repeated QR or MAC: tracing the earlier module ("N modules back")
+
+[data/sync_repository.py](../src/stationapp/data/sync_repository.py) — `trace_earlier_module()`,
+`ModuleTrace`:
+
+```
+trace_earlier_module(session, qr=… | mac=…, exclude_qr, before_outbox_id, current_position)
+  walk the committed tray records (outbox rows, newest first; only trays before the current one)
+  each tray's modules (slots with a QR) from the last slot to the first:
+     same QR, or same final MAC (Pricol MAC in Stock + Pricol, else Stock MAC) → ModuleTrace
+     otherwise count it as "after"
+  modules_back = modules after the earlier one + current_position (the current module's place
+                 in its own tray: 1 = first)
+```
+
+| Where | Found by | Shown / sent |
+|---|---|---|
+| QR scanned again (`scan_qr` → `_qr_owner` → `module_qr_owner`) | QR, `current_position` = QRs already scanned in this tray + 1 | Hold message and hold screen: tray, slot, MAC, Batch Code, finished time, *N modules back*. After the Supervisor approves the re-worked module, the same text is the module's box **note** (`rework_notes()` → record `note` → `modules_of()`). |
+| Box rejects a module as `duplicate` (`BoxReportService._record` → `_trace`) | final MAC, excluding the module's own QR | `RejectedModule.trace` → hold screen (`words`), `QR_CONFLICT_REPORTED` event (`earlier_qr`, `earlier_tray`, `earlier_slot`, `earlier_mac`, `earlier_batch_code`, `modules_back`), error log line. |
+
+The box's answer to a module comes after its report, so a MAC duplicate's
+trace cannot go into that module's note; it is kept on the station (hold
+screen, event, log) for the Supervisor.
+
 ---
 
 ## 11. MAC addresses: lifecycle, box blocks, reservation
@@ -644,7 +694,7 @@ For each purpose (`STOCK_RF_TEST`, `PRICOL_PRODUCTION`) the station holds a
 **current** block and, when it runs low, a **reserve** block:
 
 ```
-BoxBlockService.ensure(purpose)                     (called by the READY check)
+BoxBlockService.ensure(purpose)                     (READY check with top_up, and top_up_in_use() after each report)
   _send_owed_promotes()     tell the box about earlier current → reserve switches
   _retire_other_ranges()    Supervisor changed the master range → close old blocks
   _top_up():
@@ -687,7 +737,7 @@ plays the box in memory. See also [box_integration.md](box_integration.md).
 | Login (phone + 6-digit PIN) | `BoxAuthenticationService` ([box_auth.py](../src/stationapp/services/box_auth.py)) | `PinChangeRequired` → new PIN dialog. |
 | MAC blocks | `BoxBlockService` | Section 11. |
 | Report trays | `BoxReportService.report()` ([box_reporting.py](../src/stationapp/services/box_reporting.py)) | Up to 500 modules per report, from the outbox. |
-| Background retry | `BoxReportScheduler` | Every `BOX_REPORT_RETRY_SECONDS` while modules wait; also on commit, login, logout, startup. |
+| Background retry | `BoxReportScheduler` | Every `BOX_REPORT_RETRY_SECONDS` while modules wait; also on commit, login, logout, startup. A request that arrives while a report runs makes the same thread run once more (`_again`), so a tray committed mid-report is not left for the retry timer. `wait_for_report(timeout)` lets the panel wait for a finished tray's answer. |
 | Hold | `BoxReportService.hold()`, `clear_hold()` | Box `on_hold`, re-used QR, or refused Batch Code. A Supervisor clears it with phone + PIN. |
 
 Report algorithm:
@@ -708,7 +758,13 @@ report(trigger)
 ```
 
 Reports **never stop the line** (except a hold): a tray is safe in the
-outbox from the moment it is committed.
+outbox from the moment it is committed. The panel waits at most 25 s for a
+finished tray's answer (9.8), then carries on.
+
+**Where `client.report` is called:** only in `BoxGateway.report()`
+([gateway.py](../src/stationapp/drivers/box/gateway.py)), whose only caller is
+`BoxReportService._report()`. Triggers: `TRAY` (commit listener), `RETRY`,
+`LOGIN`, `STARTUP`, `HOLD_CLEARED`, `LOGOUT` / `SESSION_CLOSE` (blocking), `MANUAL`.
 
 ---
 
@@ -862,7 +918,9 @@ Useful log lines to search for:
 | `Golden Rig request` | Each rig request (tray test or retry, slots). |
 | `Golden Rig probe` / `Golden Rig connection attempt` | WiFi / reachability retries. |
 | `Cannot resolve ... last known address` | mDNS name failed; last address used. |
-| `Batch committed and queued` | COMPLETE BATCH succeeded. |
+| `Batch committed and queued` | The tray was completed (automatically after the last QR scan). |
+| `Tray finished \| …` | The box's answer to the tray, as shown to the operator. |
+| `Box rejected module \| … earlier=…` | A rejected module, with the earlier module on this station for a duplicate MAC. |
 | `Box report` / `Box report not sent` | Report result or the reason it waits. |
 | `Box block received` / `Box block top-up failed` | MAC block traffic. |
 | `Startup recovery quarantined` | MACs found in PROGRAMMING after a crash. |

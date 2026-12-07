@@ -41,7 +41,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from unisemble_client import InvalidBatchIdError, InvalidMacError, Module, errors, normalize_batch_id
 
 from stationapp.data.models import OutboxModel, StationSettingModel
-from stationapp.data.sync_repository import QrRegistryRepository, ReportQueueRepository
+from stationapp.data.sync_repository import QrRegistryRepository, ReportQueueRepository, trace_earlier_module, tray_modules
 from stationapp.data.unit_of_work import UnitOfWork
 from stationapp.domain.audit import AuditRecord
 from stationapp.domain.events import EventType, ManufacturingEvent
@@ -82,10 +82,16 @@ class RejectedModule:
     qr: str
     mac: str
     reason: str
+    # For "duplicate": the earlier module on this station with this MAC
+    # (tray, slot, QR, Batch Code, how many modules back), if found.
+    trace: str | None = None
 
     @property
     def words(self) -> str:
-        return REJECT_WORDS.get(self.reason, f"Rejected by the box: {self.reason}.")
+        words = REJECT_WORDS.get(self.reason, f"Rejected by the box: {self.reason}.")
+        if self.reason == "duplicate":
+            words += f" Earlier module with this address: {self.trace}." if self.trace else " No earlier module with this address was found on this station."
+        return words
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,7 +190,10 @@ def modules_of(record: dict[str, Any]) -> list[tuple[int, Module]]:
         if not mac or not qr or slot.get("disposition") == "EMPTY":
             continue
         passed = slot.get("disposition") == "PASS"
-        note = None if passed else (slot.get("hold_reason") or slot.get("disposition") or "failed")[:NOTE_LIMIT]
+        failure = None if passed else (slot.get("hold_reason") or slot.get("disposition") or "failed")
+        # The station's own note (e.g. a re-worked module: where its QR
+        # was bound before and how many modules back) goes with it.
+        note = "; ".join(text for text in (failure, slot.get("note")) if text)[:NOTE_LIMIT] or None
         modules.append((slot["slot_number"], Module(qr=qr, mac=MacAddress.parse(mac).compact, passed=passed, note=note, batch_id=slot.get("batch_code"))))
     return modules
 
@@ -324,16 +333,26 @@ class BoxReportService:
             if result is not None:
                 # The SDK returns the very Module objects that were sent.
                 reasons = {id(module): reason for module, reason in result.rejected}
+                by_tray = {row.aggregate_id: row for row in rows}
                 for index, module in enumerate(pending.modules):
                     reason = reasons.get(id(module))
                     if reason is None:
                         registry.set_status(module.qr, "SYNCED")
                         continue
-                    item = RejectedModule(module.qr, module.mac, reason)
+                    batch_id, jig_id, slot = pending.where[index]
+                    trace = self._trace(uow.session, by_tray.get(batch_id), slot, module) if reason == "duplicate" else None
+                    item = RejectedModule(module.qr, module.mac, reason, trace.describe() if trace is not None else None)
                     rejected.append(item)
                     registry.set_status(module.qr, "CONFLICT", item.words)
-                    batch_id, jig_id, slot = pending.where[index]
-                    uow.events.append(self._event(batch_id, jig_id, slot, module, EventType.QR_CONFLICT_REPORTED, reason=reason, words=item.words))
+                    logger.error(
+                        "Box rejected module | qr=%s mac=%s reason=%s tray=%s slot=%s earlier=%s",
+                        module.qr, module.mac, reason, batch_id, slot, item.trace or "-",
+                    )
+                    extra = {} if trace is None else {
+                        "earlier_qr": trace.qr, "earlier_tray": trace.tray, "earlier_slot": trace.slot,
+                        "earlier_mac": trace.mac, "earlier_batch_code": trace.batch_code, "modules_back": trace.modules_back,
+                    }
+                    uow.events.append(self._event(batch_id, jig_id, slot, module, EventType.QR_CONFLICT_REPORTED, reason=reason, words=item.words, **extra))
                 for row in rows:
                     uow.events.append(ManufacturingEvent(
                         event_type=EventType.UPLOAD_CONFIRMED,
@@ -350,6 +369,14 @@ class BoxReportService:
             run.qr_conflicts = len(rejected)
             run.detail = None if result is None else f"accepted {len(result.accepted)}, reprogrammed {len(result.reprogrammed)}, rejected {len(result.rejected)}"
             uow.commit()
+
+    @staticmethod
+    def _trace(session: Session, row: OutboxModel | None, slot: int, module: Module):
+        """The earlier module on this station with the same MAC as module."""
+        if row is None:
+            return None
+        position = next((index for index, item in enumerate(tray_modules(row.payload or {}), start=1) if item["slot_number"] == slot), 1)
+        return trace_earlier_module(session, mac=module.mac, exclude_qr=module.qr, before_outbox_id=row.id, current_position=position)
 
     def _failed(self, trigger: str, pending: _Pending, detail: str) -> None:
         self._last_error = detail
@@ -628,8 +655,8 @@ class BoxReportService:
         )
 
 
-def _rejected_json(item: RejectedModule) -> dict[str, str]:
-    return {"qr": item.qr, "mac": item.mac, "reason": item.reason}
+def _rejected_json(item: RejectedModule) -> dict[str, str | None]:
+    return {"qr": item.qr, "mac": item.mac, "reason": item.reason, "trace": item.trace}
 
 
 def _bad_json(item: BadBatchId) -> dict[str, Any]:
@@ -680,6 +707,11 @@ class BoxReportScheduler:
         self._timer: threading.Timer | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        # A request that came while a report was running: that report may
+        # have collected the queue before the new tray was committed, so
+        # the same thread runs once more afterwards.
+        self._again: str | None = None
+        self._active = False        # the thread still takes follow-up requests
         self.last_report: ReportRun | None = None
         service.add_hold_listener(self._notify)
         # Trays held back by the hold go out as soon as it is cleared.
@@ -702,9 +734,11 @@ class BoxReportScheduler:
             self._notify()
             return False
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            if self._active:
+                self._again = trigger
                 return False
             self._cancel_timer()
+            self._active = True
             self._thread = threading.Thread(target=self._run, args=(trigger,), name="box-report", daemon=True)
             self._thread.start()
         self._notify()
@@ -726,18 +760,44 @@ class BoxReportScheduler:
         if thread is not None:
             thread.join(timeout)
 
+    def wait_for_report(self, timeout: float) -> ReportRun | None:
+        """Wait up to timeout seconds for the running report (including
+        the run a just-committed tray asked for) and return its outcome.
+
+        None: no box is configured, or the box has not answered in time;
+        the tray then stays queued and goes out on its own.
+        """
+        if not self._service.configured:
+            return None
+        thread = self._thread
+        if thread is None:
+            return self.last_report
+        thread.join(timeout)
+        if thread.is_alive():
+            return None
+        return self.last_report
+
     def shutdown(self) -> None:
         with self._lock:
             self._cancel_timer()
 
     def _run(self, trigger: str) -> None:
-        try:
-            run = self._service.report(trigger)
-        except ReportInProgress:
-            return
-        except Exception:  # noqa: BLE001
-            logger.exception("Background box report failed")
-            run = ReportRun(trigger, False, detail="Unexpected error")
+        while True:
+            try:
+                run = self._service.report(trigger)
+            except ReportInProgress as exc:
+                # A blocking report (report_now) holds the service.
+                run = ReportRun(trigger, False, detail=str(exc))
+            except Exception:  # noqa: BLE001
+                logger.exception("Background box report failed")
+                run = ReportRun(trigger, False, detail="Unexpected error")
+            with self._lock:
+                again, self._again = self._again, None
+                if again is None or not run.success:
+                    # A failed run is followed by the retry timer instead.
+                    self._active = False
+                    break
+            trigger = again
         self.last_report = run
         if not run.success and not run.login_required and not run.held:
             with self._lock:

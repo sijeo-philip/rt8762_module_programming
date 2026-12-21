@@ -41,6 +41,9 @@ class EventType(str, Enum):
     QR_SCANNING_STARTED = "QR_SCANNING_STARTED"
     MODULE_QR_BOUND = "MODULE_QR_BOUND"
     QR_CONFLICT_REPORTED = "QR_CONFLICT_REPORTED"
+    # A repeated QR the Supervisor judged a supplier (manufacturer) defect:
+    # the module is put on HOLD and kept apart; the box records it as kept aside.
+    MODULE_SET_ASIDE = "MODULE_SET_ASIDE"
 
     # The tray went back to its first step, keeping its MACs.
     BATCH_RESTARTED = "BATCH_RESTARTED"

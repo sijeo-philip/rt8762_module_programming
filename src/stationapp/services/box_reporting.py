@@ -3,8 +3,9 @@
 A committed batch (one tray) waits in the outbox, saved in the same
 transaction as the commit, until the box has recorded it (R1, R11, R12).
 Each report carries, for every module that received a box address, its
-QR, that address, whether it passed and its Batch Code (the SDK 7.0
-batch_id, given when the tray was committed): the Stock MAC in Stock
+QR, that address, whether it passed, its Batch Code (the SDK batch_id,
+given when the tray was committed) and, for a repeated QR, its
+repeated_qr (SDK 8.0, guide 4.12): the Stock MAC in Stock
 Only mode, the Pricol MAC in Stock + Pricol mode. Temporary Stock MACs and
 modules that never received a box address are not reported.
 
@@ -21,10 +22,25 @@ stops the line: the box would refuse every later tray with it, so nothing
 more is reported until a Supervisor corrects the Batch Code at the hold
 screen and clears the hold with their phone and PIN.
 
-The station also holds itself when a QR already bound here is scanned
-again (a re-worked module: same QR, new MAC). Scanning stops until a
-supervisor clears the hold; clearing it lets that QR be bound once more,
-and the box then records the module as re-programmed.
+Repeated QRs (SDK 8.0). In a reprogramming session (set by the
+Supervisor when starting the session) every module is reported with
+repeated_qr="reprogrammed" and a QR already bound here does not stop the
+line. Otherwise the station holds itself when a QR already bound here is
+scanned again, and the Supervisor clearing the hold says, per QR, what
+happened:
+
+- user defect: the same module programmed again. The QR is bound once
+  more and the module is reported with repeated_qr="reprogrammed"; the
+  box replaces the old address.
+- manufacturer defect: a second module printed with a used label. The
+  module is put on HOLD to be kept apart and is reported with
+  repeated_qr="supplier_duplicate"; the box keeps it aside.
+
+A QR the box already has from another station comes back as
+"qr_already_used" (the module is already kept aside at the box). The
+station holds itself the same way and the Supervisor decides: user
+defect sends the module again with repeated_qr="reprogrammed";
+manufacturer defect sends nothing more.
 """
 
 from __future__ import annotations
@@ -41,6 +57,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from unisemble_client import InvalidBatchIdError, InvalidMacError, Module, errors, normalize_batch_id
 
 from stationapp.data.models import OutboxModel, StationSettingModel
+from stationapp.data.reprogramming_repository import reprogramming_enabled
 from stationapp.data.sync_repository import QrRegistryRepository, ReportQueueRepository, trace_earlier_module, tray_modules
 from stationapp.data.unit_of_work import UnitOfWork
 from stationapp.domain.audit import AuditRecord
@@ -55,13 +72,26 @@ logger = logging.getLogger(__name__)
 HOLD_KEY = "box_hold"
 QR_REUSE_KEY = "qr_reuse_hold"
 BATCH_ID_KEY = "batch_id_hold"
+QR_USED_KEY = "qr_used_elsewhere_hold"   # "qr_already_used" answers waiting for a Supervisor
+RESEND_KEY = "qr_resend"                 # modules to send again with repeated_qr="reprogrammed"
 MAX_MODULES_PER_REPORT = 500
 NOTE_LIMIT = 500
+
+# SDK 8.0 Module.repeated_qr values (guide 4.12).
+REPROGRAMMED = "reprogrammed"
+SUPPLIER_DUPLICATE = "supplier_duplicate"
+# The Supervisor's choice on the hold screen for a repeated QR.
+DEFECT_CHOICES: dict[str, str] = {
+    REPROGRAMMED: "User defect - the same module programmed again",
+    SUPPLIER_DUPLICATE: "Manufacturer defect - supplier printed this QR twice (set the module aside)",
+}
 
 REJECT_WORDS = {
     "duplicate": "This address is already on another module. Two modules must never share an address. "
                  "Take this module out and keep it apart.",
     "not_this_station": "This address was never given to this station. Take this module out and keep it apart.",
+    "qr_already_used": "This QR is already on another module. The box has kept this module aside. "
+                       "Supervisor: was it programmed again (user defect), or is it a supplier duplicate (manufacturer defect)?",
 }
 
 
@@ -75,6 +105,10 @@ class ReportInProgress(Exception):
 
 class BatchIdCorrectionError(ValueError):
     """A corrected Batch Code is missing or breaks the box's rule."""
+
+
+class RepeatedQrDecisionError(ValueError):
+    """A repeated QR on hold has no user / manufacturer defect choice."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +137,33 @@ class ReusedQr:
     batch_id: str       # the tray in which it was scanned again
     since: str
 
+    @property
+    def key(self) -> str:
+        """Key of the Supervisor's decision on the hold screen."""
+        return self.qr
+
+
+@dataclass(frozen=True, slots=True)
+class QrUsedElsewhere:
+    """A reported module the box answered with "qr_already_used": its QR
+    is live on another address (usually made at another station). The
+    box has kept it aside; a Supervisor decides what it is."""
+
+    qr: str
+    mac: str
+    passed: bool
+    note: str | None
+    batch_code: str | None
+    tray: str
+    jig: str
+    slot: int
+    original: str       # the module holding the QR now, in words
+    since: str
+
+    @property
+    def key(self) -> str:
+        return f"{self.qr}@{self.mac}"
+
 
 @dataclass(frozen=True, slots=True)
 class BadBatchId:
@@ -125,8 +186,10 @@ class BadBatchId:
 
 @dataclass(frozen=True, slots=True)
 class HoldState:
-    """The line is stopped: on hold by the box, by a re-used QR, or by a
-    Batch Code the box cannot accept."""
+    """The line is stopped (on_hold): on hold by the box, by a re-used QR,
+    or by a Batch Code the box cannot accept. Or a Supervisor decision is
+    pending (decision_pending): the box answered qr_already_used, which
+    does not stop the line (R14) but still needs a reason per module."""
 
     on_hold: bool = False
     reason: str | None = None
@@ -135,14 +198,33 @@ class HoldState:
     box_on_hold: bool = False
     reused_qrs: tuple[ReusedQr, ...] = ()
     bad_batch_ids: tuple[BadBatchId, ...] = ()
+    qr_used_elsewhere: tuple[QrUsedElsewhere, ...] = ()
+
+    @property
+    def decision_pending(self) -> bool:
+        """A qr_already_used module waits for the Supervisor's reason."""
+        return bool(self.qr_used_elsewhere)
+
+    @property
+    def needs_supervisor(self) -> bool:
+        return self.on_hold or self.decision_pending
 
     @property
     def title(self) -> str:
+        if not self.on_hold:
+            return "QR already used on another module - Supervisor decision needed"
         if self.bad_batch_ids:
             return "Line stopped: Batch Code not accepted"
         if self.box_on_hold:
             return "Line stopped by the box"
-        return "Line stopped: QR scanned again"
+        if self.reused_qrs:
+            return "Line stopped: QR scanned again"
+        return "Line stopped"
+
+    @property
+    def repeated_qr_keys(self) -> tuple[str, ...]:
+        """Every repeated QR the Supervisor must judge before clearing."""
+        return tuple(item.key for item in self.reused_qrs) + tuple(item.key for item in self.qr_used_elsewhere)
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +260,7 @@ class _Pending:
     rows: list = field(default_factory=list)
     modules: list[Module] = field(default_factory=list)
     where: dict[int, tuple[str, str, int]] = field(default_factory=dict)   # module index -> (batch, jig, slot)
+    resent: list[str] = field(default_factory=list)     # keys of RESEND_KEY entries in this report
 
 
 def modules_of(record: dict[str, Any]) -> list[tuple[int, Module]]:
@@ -194,7 +277,11 @@ def modules_of(record: dict[str, Any]) -> list[tuple[int, Module]]:
         # The station's own note (e.g. a re-worked module: where its QR
         # was bound before and how many modules back) goes with it.
         note = "; ".join(text for text in (failure, slot.get("note")) if text)[:NOTE_LIMIT] or None
-        modules.append((slot["slot_number"], Module(qr=qr, mac=MacAddress.parse(mac).compact, passed=passed, note=note, batch_id=slot.get("batch_code"))))
+        repeated = slot.get("repeated_qr")
+        modules.append((slot["slot_number"], Module(
+            qr=qr, mac=MacAddress.parse(mac).compact, passed=passed, note=note, batch_id=slot.get("batch_code"),
+            repeated_qr=repeated if repeated in (REPROGRAMMED, SUPPLIER_DUPLICATE) else None,
+        )))
     return modules
 
 
@@ -264,7 +351,7 @@ class BoxReportService:
             return ReportRun(trigger, False, detail="On hold: a Batch Code must be corrected by a Supervisor", held=True)
 
         pending = self._collect()
-        if pending.rows and not pending.modules:
+        if pending.rows and not pending.modules and not pending.resent:
             # Trays in which no module received a box address.
             self._record(trigger, pending, None)
             return ReportRun(trigger, True, batches=len(pending.rows), detail="Nothing to report to the box")
@@ -299,11 +386,14 @@ class BoxReportService:
 
         self._login_required = False
         self._last_error = None
-        self._record(trigger, pending, result)
+        used_elsewhere = self._record(trigger, pending, result)
         logger.info(
-            "Box report | modules=%d accepted=%d reprogrammed=%d rejected=%d on_hold=%s",
-            len(pending.modules), len(result.accepted), len(result.reprogrammed), len(result.rejected), result.on_hold,
+            "Box report | modules=%d accepted=%d reprogrammed=%d set_aside=%d rejected=%d on_hold=%s",
+            len(pending.modules), len(result.accepted), len(result.reprogrammed), len(result.set_aside), len(result.rejected), result.on_hold,
         )
+        if used_elsewhere:
+            # No box hold: the station stops itself until a Supervisor decides.
+            self._call_listeners(self._hold_listeners)
         if self._blocks is not None:
             self._blocks.top_up_in_use()
         return ReportRun(trigger, True, modules=len(pending.modules), batches=len(pending.rows), rejected=len(result.rejected))
@@ -311,6 +401,15 @@ class BoxReportService:
     def _collect(self) -> _Pending:
         pending = _Pending()
         with self._session_factory() as session:
+            # Modules a Supervisor judged re-programmed after the box
+            # answered "qr_already_used": the same module, sent again.
+            for item in _resend_value(session):
+                pending.where[len(pending.modules)] = (item["tray"], item["jig"], item["slot"])
+                pending.resent.append(item["key"])
+                pending.modules.append(Module(
+                    qr=item["qr"], mac=item["mac"], passed=item["passed"], note=item.get("note"),
+                    batch_id=item.get("batch_code"), repeated_qr=REPROGRAMMED,
+                ))
             for row in ReportQueueRepository(session).pending():
                 modules = modules_of(row.payload)
                 if pending.modules and len(pending.modules) + len(modules) > MAX_MODULES_PER_REPORT:
@@ -322,24 +421,47 @@ class BoxReportService:
             session.expunge_all()
         return pending
 
-    def _record(self, trigger: str, pending: _Pending, result) -> None:
+    def _record(self, trigger: str, pending: _Pending, result) -> int:
+        """Save the box's answer; returns how many modules came back as
+        "qr_already_used" (the station then holds itself)."""
+        used_elsewhere: list[QrUsedElsewhere] = []
         with UnitOfWork(self._session_factory) as uow:
             queue = ReportQueueRepository(uow.session)
             registry = QrRegistryRepository(uow.session)
             run = queue.start_run(trigger)
             rows = [uow.session.merge(row) for row in pending.rows]
             queue.mark_uploaded(rows)
+            if pending.resent:
+                _save_resend(uow.session, [item for item in _resend_value(uow.session) if item["key"] not in pending.resent], "BOX")
             rejected: list[RejectedModule] = []
             if result is not None:
                 # The SDK returns the very Module objects that were sent.
-                reasons = {id(module): reason for module, reason in result.rejected}
+                refusals = {id(item.module): item for item in result.rejected}
+                set_aside = {id(module) for module in result.set_aside}
                 by_tray = {row.aggregate_id: row for row in rows}
+                since = _utc_now().isoformat()
                 for index, module in enumerate(pending.modules):
-                    reason = reasons.get(id(module))
-                    if reason is None:
+                    batch_id, jig_id, slot = pending.where[index]
+                    refusal = refusals.get(id(module))
+                    if id(module) in set_aside:
+                        # A supplier duplicate: kept aside at the box, no hold.
+                        # The QR's registry row stays the original module's.
+                        uow.events.append(self._event(batch_id, jig_id, slot, module, EventType.MODULE_SET_ASIDE, by="box", repeated_qr=module.repeated_qr))
+                        logger.warning("Box kept module aside | qr=%s mac=%s tray=%s slot=%s", module.qr, module.mac, batch_id, slot)
+                        continue
+                    if refusal is None:
                         registry.set_status(module.qr, "SYNCED")
                         continue
-                    batch_id, jig_id, slot = pending.where[index]
+                    reason = refusal.reason
+                    if reason == "qr_already_used":
+                        item = QrUsedElsewhere(
+                            qr=module.qr, mac=module.mac, passed=module.passed, note=module.note, batch_code=module.batch_id,
+                            tray=batch_id, jig=jig_id, slot=slot, original=_describe_original(refusal.original), since=since,
+                        )
+                        used_elsewhere.append(item)
+                        logger.error("Box: QR already used on another module | qr=%s mac=%s tray=%s slot=%s original=%s", module.qr, module.mac, batch_id, slot, item.original)
+                        uow.events.append(self._event(batch_id, jig_id, slot, module, EventType.QR_CONFLICT_REPORTED, reason=reason, words=REJECT_WORDS[reason], original=item.original))
+                        continue
                     trace = self._trace(uow.session, by_tray.get(batch_id), slot, module) if reason == "duplicate" else None
                     item = RejectedModule(module.qr, module.mac, reason, trace.describe() if trace is not None else None)
                     rejected.append(item)
@@ -362,13 +484,27 @@ class BoxReportService:
                         payload={"reported_to": "box", "trigger": trigger},
                     ))
                 self._save_hold(uow.session, result.on_hold, result.hold_reason, rejected)
+                if used_elsewhere:
+                    held = _qr_used_value(uow.session)
+                    known = {item["key"] for item in held}
+                    held += [_used_json(item) for item in used_elsewhere if item.key not in known]
+                    _save_qr_used(uow.session, held, "BOX")
+                    uow.audit.append(AuditRecord(
+                        user_id="SYSTEM", station_id=self._station_id, record_type="QR_REUSE_HOLD", record_id=self._station_id,
+                        action="HOLD_SET", reason="The box answered qr_already_used: a Supervisor must say re-programmed or supplier duplicate",
+                        new_value={"modules": [_used_json(item) for item in used_elsewhere]},
+                    ))
             run.status = "SUCCESS"
             run.finished_at = _utc_now()
             run.modules = len(pending.modules)
             run.batches = len(rows)
-            run.qr_conflicts = len(rejected)
-            run.detail = None if result is None else f"accepted {len(result.accepted)}, reprogrammed {len(result.reprogrammed)}, rejected {len(result.rejected)}"
+            run.qr_conflicts = len(rejected) + len(used_elsewhere)
+            run.detail = None if result is None else (
+                f"accepted {len(result.accepted)}, reprogrammed {len(result.reprogrammed)}, "
+                f"set aside {len(result.set_aside)}, rejected {len(result.rejected)}"
+            )
             uow.commit()
+        return len(used_elsewhere)
 
     @staticmethod
     def _trace(session: Session, row: OutboxModel | None, slot: int, module: Module):
@@ -411,24 +547,34 @@ class BoxReportService:
             box = row.value if row is not None and row.value.get("on_hold") else {}
             reused = tuple(ReusedQr(**item) for item in _qr_reuse_value(session)["held"])
             bad = _bad_batch_ids(session)
-        if not box and not reused and not bad:
+            elsewhere = tuple(QrUsedElsewhere(**{k: v for k, v in item.items() if k != "key"}) for item in _qr_used_value(session))
+        if not box and not reused and not bad and not elsewhere:
             return HoldState()
         reasons = [box["reason"]] if box.get("reason") else []
         reasons += [f"QR {item.qr} scanned again; already bound at {item.previous}" for item in reused]
+        reasons += [f"QR {item.qr} (MAC {item.mac}) is already used on another module: {item.original}" for item in elsewhere]
         if bad:
             reasons.append(
                 f"{len(bad)} module(s) have a Batch Code the box cannot accept ({bad[0].problem}). "
                 "No tray is reported until a Supervisor corrects it"
             )
         return HoldState(
-            on_hold=True,
+            # qr_already_used alone does not stop the line (R14).
+            on_hold=bool(box or reused or bad),
             reason="; ".join(reasons) or "On hold by the box",
             rejected=tuple(RejectedModule(**item) for item in box.get("rejected", [])),
-            since=box.get("since") or (bad[0].since if bad else None) or (reused[0].since if reused else None),
+            since=box.get("since") or (bad[0].since if bad else None) or (reused[0].since if reused else None) or (elsewhere[0].since if elsewhere else None),
             box_on_hold=bool(box),
             reused_qrs=reused,
             bad_batch_ids=bad,
+            qr_used_elsewhere=elsewhere,
         )
+
+    def reprogramming(self, session_id: str | None) -> bool:
+        """True when session_id is a reprogramming session (the whole
+        session is reported with repeated_qr="reprogrammed")."""
+        with self._session_factory() as session:
+            return reprogramming_enabled(session, session_id)
 
     # -- Batch Code the box cannot accept ----------------------------------
 
@@ -503,26 +649,49 @@ class BoxReportService:
         with self._session_factory() as session:
             return bool(_qr_reuse_value(session)["held"])
 
-    def reuse_approved(self, qr: str) -> bool:
+    def reuse_decision(self, qr: str) -> str | None:
+        """The Supervisor's decision for a QR scanned again, once the hold
+        is cleared: REPROGRAMMED or SUPPLIER_DUPLICATE; None if not approved."""
         with self._session_factory() as session:
-            return qr in _qr_reuse_value(session)["approved"]
+            return _qr_reuse_value(session)["approved"].get(qr)
+
+    def reuse_approved(self, qr: str) -> bool:
+        return self.reuse_decision(qr) is not None
 
     def reuse_bound(self, qr: str) -> None:
-        """The approved QR is bound again; the approval is used up."""
+        """A re-programmed module's QR is bound again; the approval is used
+        up (the registry row now carries it, also across a tray restart).
+        A supplier duplicate's approval stays until its tray is committed
+        (reuse_committed): its QR stays the original module's."""
         with UnitOfWork(self._session_factory) as uow:
             value = _qr_reuse_value(uow.session)
-            if qr in value["approved"]:
-                value["approved"].remove(qr)
+            if value["approved"].get(qr) == REPROGRAMMED:
+                del value["approved"][qr]
                 _save_qr_reuse(uow.session, value, "STATION")
                 uow.commit()
 
-    def clear_hold(self, phone: str, pin: str, corrections: Mapping[tuple[int, int], str] | None = None) -> None:
+    def reuse_committed(self, qrs) -> None:
+        """The tray carrying these QRs is committed; their approvals are used up."""
+        qrs = set(qrs)
+        if not qrs:
+            return
+        with UnitOfWork(self._session_factory) as uow:
+            value = _qr_reuse_value(uow.session)
+            if qrs & set(value["approved"]):
+                value["approved"] = {qr: decision for qr, decision in value["approved"].items() if qr not in qrs}
+                _save_qr_reuse(uow.session, value, "STATION")
+                uow.commit()
+
+    def clear_hold(self, phone: str, pin: str, corrections: Mapping[tuple[int, int], str] | None = None, decisions: Mapping[str, str] | None = None) -> None:
         """A supervisor's phone and PIN, typed at the station (R16).
 
         corrections: the corrected Batch Code of every module held for one
         the box cannot accept, keyed by BadBatchId.key. They are checked
         before the box is asked, and saved only once the box has accepted
         the Supervisor.
+        decisions: for every repeated QR on hold (HoldState.repeated_qr_keys),
+        REPROGRAMMED (user defect) or SUPPLIER_DUPLICATE (manufacturer
+        defect). Also checked before the box is asked.
 
         Raises AuthenticationFailed, AuthorizationError or
         BatchIdCorrectionError when the hold stays; the line restarts only
@@ -531,6 +700,7 @@ class BoxReportService:
         if self._gateway is None:
             raise AuthenticationFailed("The box is not configured")
         fixed = self._check_corrections(corrections or {})
+        chosen = self._check_decisions(decisions or {})
         try:
             cleared = self._gateway.clear_hold(phone.strip(), pin)
         except errors.WrongPin as exc:
@@ -550,12 +720,33 @@ class BoxReportService:
             self._save_hold(uow.session, False, None, [])
             if previous.bad_batch_ids:
                 self._apply_corrections(uow, previous.bad_batch_ids, fixed, phone.strip() or "SUPERVISOR")
+            by = phone.strip() or "SUPERVISOR"
             reuse = _qr_reuse_value(uow.session)
             if reuse["held"]:
-                # The supervisor has seen the module: its QR may be bound again.
-                reuse["approved"] += [item["qr"] for item in reuse["held"] if item["qr"] not in reuse["approved"]]
+                # The supervisor has seen the module: its QR may be scanned
+                # again, and is then reported as the Supervisor decided.
+                for item in reuse["held"]:
+                    reuse["approved"][item["qr"]] = chosen[item["qr"]]
+                    self._decision_audit(uow, by, item["qr"], chosen[item["qr"]], f"QR scanned again; already bound at {item['previous']}")
                 reuse["held"] = []
-                _save_qr_reuse(uow.session, reuse, phone.strip() or "SUPERVISOR")
+                _save_qr_reuse(uow.session, reuse, by)
+            if previous.qr_used_elsewhere:
+                resend = _resend_value(uow.session)
+                for item in previous.qr_used_elsewhere:
+                    decision = chosen[item.key]
+                    self._decision_audit(uow, by, item.qr, decision, f"Box: QR already used ({item.original}); module MAC {item.mac}")
+                    if decision == REPROGRAMMED and not any(entry["key"] == item.key for entry in resend):
+                        # The same module programmed again: send it again so
+                        # the box makes it the live one (guide 4.12, case 6).
+                        resend.append(_used_json(item))
+                    elif decision == SUPPLIER_DUPLICATE:
+                        # Already kept aside at the box; nothing more to send.
+                        uow.events.append(ManufacturingEvent(
+                            event_type=EventType.MODULE_SET_ASIDE, batch_id=item.tray, station_id=self._station_id, jig_id=item.jig,
+                            slot_number=item.slot, module_qr=item.qr, payload={"mac": item.mac, "by": by, "repeated_qr": SUPPLIER_DUPLICATE},
+                        ))
+                _save_resend(uow.session, resend, by)
+                _save_qr_used(uow.session, [], by)
             uow.audit.append(AuditRecord(
                 user_id=phone.strip() or "UNKNOWN",
                 station_id=self._station_id,
@@ -567,13 +758,40 @@ class BoxReportService:
                     "reason": previous.reason,
                     "rejected": [_rejected_json(item) for item in previous.rejected],
                     "reused_qrs": [item.qr for item in previous.reused_qrs],
+                    "qr_used_elsewhere": [item.key for item in previous.qr_used_elsewhere],
                     "bad_batch_ids": [_bad_json(item) for item in previous.bad_batch_ids],
+                    "repeated_qr_decisions": chosen,
                 },
                 new_value={"on_hold": False},
             ))
             uow.commit()
         logger.info("Station hold cleared by a supervisor")
         self._call_listeners(self._cleared_listeners)
+
+    def _check_decisions(self, decisions: Mapping[str, str]) -> dict[str, str]:
+        """The Supervisor's user / manufacturer defect choice for every
+        repeated QR on hold."""
+        chosen: dict[str, str] = {}
+        hold = self.hold()
+        names = {item.key: item.qr for item in hold.reused_qrs} | {item.key: item.qr for item in hold.qr_used_elsewhere}
+        for key in hold.repeated_qr_keys:
+            decision = decisions.get(key)
+            if decision not in DEFECT_CHOICES:
+                raise RepeatedQrDecisionError(f"Choose User defect or Manufacturer defect for QR {names[key]}.")
+            chosen[key] = decision
+        return chosen
+
+    def _decision_audit(self, uow: UnitOfWork, by: str, qr: str, decision: str, context: str) -> None:
+        uow.audit.append(AuditRecord(
+            user_id=by,
+            station_id=self._station_id,
+            record_type="REPEATED_QR",
+            record_id=qr,
+            action="REPEATED_QR_DECIDED",
+            reason=f"{DEFECT_CHOICES[decision]} ({context})",
+            new_value={"qr": qr, "repeated_qr": decision},
+        ))
+        logger.info("Repeated QR decided by a Supervisor | qr=%s repeated_qr=%s", qr, decision)
 
     def _check_corrections(self, corrections: Mapping[tuple[int, int], str]) -> dict[tuple[int, int], str]:
         """The corrected Batch Codes, trimmed and checked against the box's rule."""
@@ -682,19 +900,75 @@ def _save_bad_batch_ids(session: Session, bad: list[BadBatchId], updated_by: str
     session.flush()
 
 
-def _qr_reuse_value(session: Session) -> dict[str, list]:
+def _qr_reuse_value(session: Session) -> dict[str, Any]:
+    """held: QRs scanned again, waiting for a Supervisor.
+    approved: QR -> the Supervisor's repeated_qr decision. (A list of QRs,
+    from before SDK 8.0, reads as re-programmed modules.)"""
     row = session.get(StationSettingModel, QR_REUSE_KEY)
     value = dict(row.value) if row is not None else {}
-    return {"held": list(value.get("held", [])), "approved": list(value.get("approved", []))}
+    approved = value.get("approved", {})
+    if isinstance(approved, list):
+        approved = {qr: REPROGRAMMED for qr in approved}
+    return {"held": list(value.get("held", [])), "approved": dict(approved)}
 
 
-def _save_qr_reuse(session: Session, value: dict[str, list], updated_by: str) -> None:
-    row = session.get(StationSettingModel, QR_REUSE_KEY)
+def _save_qr_reuse(session: Session, value: dict[str, Any], updated_by: str) -> None:
+    _save_setting(session, QR_REUSE_KEY, value, updated_by)
+
+
+def _qr_used_value(session: Session) -> list[dict[str, Any]]:
+    row = session.get(StationSettingModel, QR_USED_KEY)
+    return list(row.value.get("held", [])) if row is not None else []
+
+
+def _save_qr_used(session: Session, held: list[dict[str, Any]], updated_by: str) -> None:
+    _save_setting(session, QR_USED_KEY, {"held": held}, updated_by)
+
+
+def _resend_value(session: Session) -> list[dict[str, Any]]:
+    row = session.get(StationSettingModel, RESEND_KEY)
+    return list(row.value.get("modules", [])) if row is not None else []
+
+
+def _save_resend(session: Session, modules: list[dict[str, Any]], updated_by: str) -> None:
+    _save_setting(session, RESEND_KEY, {"modules": modules}, updated_by)
+
+
+def _save_setting(session: Session, key: str, value: dict[str, Any], updated_by: str) -> None:
+    row = session.get(StationSettingModel, key)
     if row is None:
-        session.add(StationSettingModel(key=QR_REUSE_KEY, value=value, updated_at=_utc_now(), updated_by=updated_by))
+        session.add(StationSettingModel(key=key, value=value, updated_at=_utc_now(), updated_by=updated_by))
     else:
         row.value, row.updated_at, row.updated_by = value, _utc_now(), updated_by
     session.flush()
+
+
+def _used_json(item: QrUsedElsewhere) -> dict[str, Any]:
+    return {
+        "key": item.key, "qr": item.qr, "mac": item.mac, "passed": item.passed, "note": item.note,
+        "batch_code": item.batch_code, "tray": item.tray, "jig": item.jig, "slot": item.slot,
+        "original": item.original, "since": item.since,
+    }
+
+
+def _describe_original(original) -> str:
+    """The box's OriginalRecord in words for the hold screen."""
+    if original is None:
+        return "no details from the box"
+    parts = [f"MAC {original.mac}", f"station {original.station}"]
+    if original.batch_id:
+        parts.append(f"Batch Code {original.batch_id}")
+    if original.first_reported_at:
+        parts.append(f"first reported {_local(original.first_reported_at)}")
+    parts.append(f"state {original.state}")
+    return ", ".join(parts)
+
+
+def _local(iso: str) -> str:
+    try:
+        return datetime.fromisoformat(iso).astimezone().strftime("%d-%m-%Y %H:%M")
+    except ValueError:
+        return iso
 
 
 class BoxReportScheduler:

@@ -63,6 +63,10 @@ from stationapp.services.programming import (
 )
 from stationapp.services.workflow import OperatorWorkflow, WorkflowService
 
+# SDK 8.0 Module.repeated_qr values (box_reporting.REPROGRAMMED / SUPPLIER_DUPLICATE).
+REPEATED_QR_REPROGRAMMED = "reprogrammed"
+REPEATED_QR_SUPPLIER_DUPLICATE = "supplier_duplicate"
+
 logger = logging.getLogger(__name__)
 
 # Printable ASCII without spaces. Tighten once the module QR format is fixed.
@@ -149,9 +153,13 @@ class QrReuseGate(Protocol):
 
     def hold_for_reused_qr(self, qr: str, previous: str, batch_id: str) -> None: ...
 
-    def reuse_approved(self, qr: str) -> bool: ...
+    def reuse_decision(self, qr: str) -> str | None: ...
 
     def reuse_bound(self, qr: str) -> None: ...
+
+    def reuse_committed(self, qrs) -> None: ...
+
+    def reprogramming(self, session_id: str | None) -> bool: ...
 
 
 class BatchCodes(Protocol):
@@ -581,17 +589,28 @@ class ProductionController:
 
             owner = self._qr_owner(qr, batch)
             rework_of = None
+            supplier_duplicate = False
             if owner is not None and not any(slot.module_qr == qr for slot in batch.slots.values()) and self._qr_reuse is not None:
-                # Same QR, new MAC: a re-worked module, or a wrong label.
-                if not self._qr_reuse.reuse_approved(qr):
+                # Same QR, new MAC: a module programmed again, or a second
+                # module printed with a used label (SDK 8.0 repeated_qr).
+                if self._qr_reuse.reprogramming(batch.session_id):
+                    # Reprogramming session: the whole batch is programmed again.
+                    decision = REPEATED_QR_REPROGRAMMED
+                else:
+                    decision = self._qr_reuse.reuse_decision(qr)
+                if decision is None:
                     self._qr_reuse.hold_for_reused_qr(qr, owner, batch.batch_id)
                     self._last_error = f"Station on hold: QR {qr} is already bound at {owner}"
                     self._notify()
                     raise ProductionError(
                         f"STATION ON HOLD: QR {qr} is already bound at {owner}. "
-                        "A Supervisor must check the module and clear the hold; then scan it again."
+                        "A Supervisor must check the module, choose User defect or Manufacturer defect "
+                        "and clear the hold; then scan it again."
                     )
-                rework_of = owner
+                if decision == REPEATED_QR_SUPPLIER_DUPLICATE:
+                    supplier_duplicate = True
+                else:
+                    rework_of = owner
             elif owner is not None:
                 raise ProductionError(f"Duplicate QR: {qr} is already bound at {owner}")
 
@@ -609,14 +628,24 @@ class ProductionController:
 
             payload = {"rework_of": rework_of} if rework_of else {}
             events = [self._event(batch, EventType.MODULE_QR_BOUND, slot=slot_number, module_qr=qr, server_status=server_status, module_failed=batch.slots[slot_number].is_held, **payload)]
+            if supplier_duplicate:
+                # Manufacturer defect: a second module with a used label. It
+                # is put on HOLD to be kept apart and reported as a supplier
+                # duplicate; the QR stays the original module's.
+                reason = f"Supplier duplicate QR {qr} (already bound at {owner}): set this module aside"
+                batch.set_aside_module(slot_number, reason)
+                events.append(self._event(batch, EventType.MODULE_SET_ASIDE, slot=slot_number, module_qr=qr, by="supervisor", repeated_qr=REPEATED_QR_SUPPLIER_DUPLICATE, previous=owner))
             bind = getattr(self._store, "bind_module_qr", None)
             if bind is not None:
-                bind(batch, events, module_qr=qr, slot_number=slot_number, server_status=server_status, rework_of=rework_of)
+                bind(batch, events, module_qr=qr, slot_number=slot_number, server_status=server_status, rework_of=rework_of, keep_registry=supplier_duplicate)
             else:
                 self._store.save(batch, events)
             if rework_of and self._qr_reuse is not None:
                 self._qr_reuse.reuse_bound(qr)
-            self._last_error = None
+            self._last_error = (
+                f"SLOT {slot_number}: QR {qr} is a supplier duplicate. The module is on HOLD - set it aside with the rejects."
+                if supplier_duplicate else None
+            )
             if batch.state is BatchState.QR_BOUND:
                 self._timing.mark_done(batch.batch_id, timing.QR_SCAN, (slot.number for slot in batch.qr_scan_slots))
 
@@ -1553,7 +1582,9 @@ class ProductionController:
         batch.queue_upload()
         events.append(self._event(batch, EventType.UPLOAD_QUEUED))
         notes = getattr(self._store, "rework_notes", None)
-        record = build_batch_record(batch, batch_codes=codes, notes=notes(batch.batch_id) if notes is not None else None)
+        rework = notes(batch.batch_id) if notes is not None else {}
+        repeated = self._repeated_qr_flags(batch, rework)
+        record = build_batch_record(batch, batch_codes=codes, notes=rework or None, repeated_qr=repeated)
         if code_state is None:
             self._store.save_and_enqueue(batch, events, record)
         else:
@@ -1562,6 +1593,9 @@ class ProductionController:
         self._timing.completed(batch.batch_id, {
             number: value.value for number, value in batch.dispositions.items() if value is not SlotDisposition.EMPTY
         })
+        duplicates = [batch.slots[number].module_qr for number, flag in repeated.items() if flag == REPEATED_QR_SUPPLIER_DUPLICATE]
+        if duplicates and self._qr_reuse is not None:
+            self._qr_reuse.reuse_committed(duplicates)
         if self._batch_codes is not None:
             self._batch_codes.notify()
             if completed:
@@ -1572,6 +1606,22 @@ class ProductionController:
                 callback(batch)
             except Exception:  # noqa: BLE001 - upload problems never fail production
                 logger.exception("Commit listener failed")
+
+    def _repeated_qr_flags(self, batch: Batch, rework: Mapping[int, str]) -> dict[int, str]:
+        """slot -> SDK 8.0 repeated_qr of each module of a tray about to be
+        committed: every module in a reprogramming session; otherwise a
+        module whose repeated QR the Supervisor judged a user defect
+        (re-programmed) or a manufacturer defect (supplier duplicate)."""
+        if self._qr_reuse is None:
+            return {}
+        modules = {slot.number: slot.module_qr for slot in batch.ordered_slots if slot.module_qr}
+        if self._qr_reuse.reprogramming(batch.session_id):
+            return {number: REPEATED_QR_REPROGRAMMED for number in modules}
+        flags = {number: REPEATED_QR_REPROGRAMMED for number in rework if number in modules}
+        for number, qr in modules.items():
+            if number not in flags and self._qr_reuse.reuse_decision(qr) == REPEATED_QR_SUPPLIER_DUPLICATE:
+                flags[number] = REPEATED_QR_SUPPLIER_DUPLICATE
+        return flags
 
     def _allocate_batch_codes(self, batch: Batch) -> tuple[dict[int, str], BatchCodeState | None, tuple[str, ...]]:
         """Batch Code of every module of a tray about to be committed,
@@ -1711,15 +1761,18 @@ def _firmware_identity(path: Path | None) -> dict[str, str] | None:
     return {"path": str(path), "sha256": digest.hexdigest()}
 
 
-def build_batch_record(batch: Batch, *, batch_codes: Mapping[int, str] | None = None, notes: Mapping[int, str] | None = None) -> dict[str, Any]:
+def build_batch_record(batch: Batch, *, batch_codes: Mapping[int, str] | None = None, notes: Mapping[int, str] | None = None, repeated_qr: Mapping[int, str] | None = None) -> dict[str, Any]:
     """Self-contained upload record preserving original identity and time.
 
     batch_codes: each module's Batch Code (slot -> code), reported to
     the box as the module's batch_id.
     notes: slot -> text for the module's box note (e.g. a re-worked
-    module: where its QR was bound before, and how many modules back)."""
+    module: where its QR was bound before, and how many modules back).
+    repeated_qr: slot -> the module's SDK 8.0 repeated_qr
+    ("reprogrammed" or "supplier_duplicate")."""
     batch_codes = batch_codes or {}
     notes = notes or {}
+    repeated_qr = repeated_qr or {}
     slots = []
     for slot in batch.ordered_slots:
         rf = slot.golden_rf_result
@@ -1739,6 +1792,7 @@ def build_batch_record(batch: Batch, *, batch_codes: Mapping[int, str] | None = 
             "hold_reason": slot.hold_reason,
             "batch_code": batch_codes.get(slot.number),
             "note": notes.get(slot.number),
+            "repeated_qr": repeated_qr.get(slot.number),
         })
 
     return {

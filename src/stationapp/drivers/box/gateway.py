@@ -1,6 +1,6 @@
 """The station's connection to the UnisemBLE box (docs/box_integration.md).
 
-The only module that holds the SDK client (unisemble_client 7.0). One
+The only module that holds the SDK client (unisemble_client 8.0). One
 client serves the whole application for its lifetime: it carries the
 station key and, while someone is logged in, that person's box session.
 

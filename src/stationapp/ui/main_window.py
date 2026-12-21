@@ -569,12 +569,16 @@ class MainWindow(QMainWindow):
         self._operation_manager.wait_for_all(timeout_ms=timeout_ms)
 
     def _on_hold_changed(self) -> None:
-        """Open the blocking hold screen while the station is on hold."""
+        """Open the blocking hold screen while the station is on hold.
+
+        A qr_already_used decision alone does not stop the line (R14): its
+        screen opens once for each new set of modules and can be put off."""
         if self._closing:
             return
         reports = self._context.box_reports
         try:
-            on_hold = reports.service.hold().on_hold
+            hold = reports.service.hold()
+            on_hold = hold.on_hold
         except Exception:  # noqa: BLE001 - the indicator must not crash the window
             logger.exception("Hold state unavailable")
             return
@@ -583,8 +587,14 @@ class MainWindow(QMainWindow):
             if self._production_panel is not None:
                 # START follows the hold at once, not at the next check.
                 self._production_panel.refresh_readiness()
-        if not on_hold or self._hold_screen_open:
+        if self._hold_screen_open:
             return
+        pending = frozenset(hold.repeated_qr_keys) if hold.decision_pending and not on_hold else frozenset()
+        if not on_hold and (not pending or pending <= getattr(self, "_decisions_shown", frozenset())):
+            if self._session_bar is not None:
+                self._session_bar.render()
+            return
+        self._decisions_shown = getattr(self, "_decisions_shown", frozenset()) | pending
         from stationapp.ui.dialogs.access_dialogs import ClearHoldDialog
 
         self._hold_screen_open = True

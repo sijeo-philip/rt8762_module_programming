@@ -109,7 +109,7 @@ Two programming modes exist (`ProgrammingMode` in
 | UI | PyQt6 |
 | Configuration | pydantic-settings (`.env` file) |
 | Database | SQLite through SQLAlchemy 2.x, migrations by Alembic |
-| Box client | `unisemble_client` SDK (version 7.0) |
+| Box client | `unisemble_client` SDK (version 8.0) |
 | Programming tool | Realtek **MPCLI** (external `.exe`, run as a subprocess) |
 | Serial / UART | pyserial |
 | Golden Rig link | TCP + TLS 1.2+, length-prefixed JSON frames |
@@ -739,6 +739,7 @@ plays the box in memory. See also [box_integration.md](box_integration.md).
 | Report trays | `BoxReportService.report()` ([box_reporting.py](../src/stationapp/services/box_reporting.py)) | Up to 500 modules per report, from the outbox. |
 | Background retry | `BoxReportScheduler` | Every `BOX_REPORT_RETRY_SECONDS` while modules wait; also on commit, login, logout, startup. A request that arrives while a report runs makes the same thread run once more (`_again`), so a tray committed mid-report is not left for the retry timer. `wait_for_report(timeout)` lets the panel wait for a finished tray's answer. |
 | Hold | `BoxReportService.hold()`, `clear_hold()` | Box `on_hold`, re-used QR, or refused Batch Code. A Supervisor clears it with phone + PIN. |
+| Repeated QR (SDK 8.0) | `clear_hold(decisions=)`, `reprogramming()`, `reuse_decision()`; `ProductionController._repeated_qr_flags` | Each repeated QR gets `repeated_qr`: a reprogramming session marks every module `reprogrammed`; otherwise the Supervisor's Reason / defect (`DEFECT_CHOICES`) gives `reprogrammed` (user defect) or `supplier_duplicate` (manufacturer defect; slot set aside). A box `qr_already_used` answer is a pending decision (`HoldState.decision_pending`) that does not stop the line. See [box_integration.md](box_integration.md#repeated-qr-codes-sdk-80-repeated_qr-guide-412). |
 
 Report algorithm:
 

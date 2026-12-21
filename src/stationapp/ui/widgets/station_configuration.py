@@ -57,6 +57,7 @@ logger = logging.getLogger(__name__)
 
 GREEN = "#166534"
 RED = "#991b1b"
+AMBER = "#92400e"
 GREY = "#64748b"
 
 _EXPECTED_ERRORS = (AccessError, GoldenRigIdentityError, ValueError, RuntimeError)
@@ -180,6 +181,20 @@ class SessionPage(_Page):
         self.layout_.addWidget(self.batch_code_box)
         self.batch_code_box.setVisible(batch_codes is not None)
 
+        # SDK 8.0 repeated_qr: the whole session is modules programmed again.
+        self.reprogram_box = QGroupBox("Reprogramming")
+        reprogram_layout = QVBoxLayout(self.reprogram_box)
+        self.reprogram_check = QCheckBox("Reprogramming session: the whole batch is being programmed again (repeated QR codes allowed)")
+        self.reprogram_check.setToolTip(
+            "Every module of this session is reported to the box as re-programmed: the new MAC replaces the old one. "
+            "A QR already used does not stop the line. Fixed until the session is closed."
+        )
+        reprogram_layout.addWidget(self.reprogram_check)
+        self.reprogram_label = QLabel()
+        self.reprogram_label.setWordWrap(True)
+        reprogram_layout.addWidget(self.reprogram_label)
+        self.layout_.addWidget(self.reprogram_box)
+
         buttons = QHBoxLayout()
         self.review_button = QPushButton("Review configuration")
         self.review_button.clicked.connect(self.refresh)
@@ -233,6 +248,7 @@ class SessionPage(_Page):
             self.problem_label.setText("\n".join(problems))
 
         self._render_batch_code()
+        self._render_reprogramming()
         self.confirm_jig.setChecked(False)
         self.confirm_rig.setChecked(False)
         self._update_buttons()
@@ -257,6 +273,25 @@ class SessionPage(_Page):
         else:
             self.batch_code_label.setText(f"{state.code}: {state.passed} of {state.threshold} passed modules (series started at {state.series_start}).")
 
+    def _render_reprogramming(self) -> None:
+        session = self._access.session
+        self.reprogram_check.setEnabled(session is None)
+        if session is None:
+            self.reprogram_label.setStyleSheet("")
+            self.reprogram_label.setText(
+                "Leave unticked for normal production: a QR scanned again stops the line and the Supervisor "
+                "chooses User defect or Manufacturer defect on the hold screen."
+            )
+            return
+        reprogramming = self._access.reprogramming
+        self.reprogram_check.setChecked(reprogramming)
+        if reprogramming:
+            self.reprogram_label.setStyleSheet(f"color: {GREEN}; font-weight: 600;")
+            self.reprogram_label.setText("REPROGRAMMING SESSION: every module is reported as re-programmed; repeated QR codes are allowed.")
+        else:
+            self.reprogram_label.setStyleSheet("")
+            self.reprogram_label.setText("Normal session: a QR scanned again stops the line until a Supervisor decides.")
+
     def _detected_slots(self) -> set[str] | None:
         if self._topology is None:
             return None
@@ -280,14 +315,26 @@ class SessionPage(_Page):
         reviewed = self._reviewed
         if reviewed is None:
             return
+        reprogramming = self.reprogram_check.isChecked()
+        if reprogramming:
+            answer = QMessageBox.question(
+                self,
+                "Reprogramming session",
+                "Start a REPROGRAMMING session?\n\n"
+                "Every module of this session is reported to the box as re-programmed: its new MAC replaces "
+                "the MAC the box already has for its QR, and a QR scanned again does not stop the line.\n\n"
+                "Use it only when the whole batch is being programmed again. It cannot be changed until the session is closed.",
+            )
+            if answer is not QMessageBox.StandardButton.Yes:
+                return
         if self._batch_codes is not None:
             threshold = self.threshold_spin.value()
 
             def start():
-                return self._access.start_session(reviewed, batch_code_threshold=threshold)
+                return self._access.start_session(reviewed, batch_code_threshold=threshold, reprogramming=reprogramming)
         else:
             def start():
-                return self._access.start_session(reviewed)
+                return self._access.start_session(reviewed, reprogramming=reprogramming)
         if self.guarded(start, "Production session started. Operators may now log in."):
             self.refresh()
 
@@ -952,7 +999,9 @@ class BoxPage(_Page):
         hold = status.hold
         self.hold_label.setText(
             f"<span style='color:{RED}; font-weight:700'>LINE STOPPED: {hold.reason or 'on hold'}</span>"
-            if hold.on_hold else "none"
+            if hold.on_hold else
+            f"<span style='color:{AMBER}; font-weight:700'>Supervisor decision needed: {hold.reason}</span>"
+            if hold.decision_pending else "none"
         )
         self.pending_label.setText(
             f"{status.pending_modules} modules in {status.pending_batches} trays"
@@ -962,7 +1011,7 @@ class BoxPage(_Page):
         last = status.last_success_at.astimezone().strftime("%d-%b-%Y %H:%M") if status.last_success_at else "never"
         self.last_label.setText(f"Last success: {last}" + (f" | Last error: {status.last_error}" if status.last_error else ""))
         self.sync_button.setEnabled(status.configured and not status.running)
-        self.hold_button.setEnabled(status.configured and hold.on_hold)
+        self.hold_button.setEnabled(status.configured and hold.needs_supervisor)
         _fill(self.runs_table, runs)
         _fill(self.conflict_table, conflicts)
 

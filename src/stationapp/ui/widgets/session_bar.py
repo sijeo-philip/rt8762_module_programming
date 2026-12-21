@@ -127,9 +127,12 @@ class SessionBar(QFrame):
         except Exception:  # noqa: BLE001 - indicator only
             self.sync_label.setText("<b>Box:</b> status unavailable")
             return
-        self.hold_button.setVisible(status.on_hold)
+        self.hold_button.setVisible(status.hold.needs_supervisor)
+        self.hold_button.setText("LINE STOPPED - Clear hold" if status.on_hold else "QR decision needed")
         if status.on_hold:
             text, colour = "LINE STOPPED - on hold", RED
+        elif status.hold.decision_pending:
+            text, colour = f"QR already used on another module - Supervisor decision needed ({len(status.hold.qr_used_elsewhere)})", AMBER
         elif status.running:
             text, colour = "reporting...", GREY
         elif not status.configured:
@@ -152,7 +155,7 @@ class SessionBar(QFrame):
 
     def _clear_hold(self) -> None:
         if self._sync is not None and ClearHoldDialog(self._sync.service, self).exec():
-            QMessageBox.information(self, "Hold cleared", "The hold is cleared. The line can start again.")
+            QMessageBox.information(self, "Hold cleared", "The hold is cleared and the Supervisor's decisions are recorded.")
             self.render()
 
     def _show_error_codes(self) -> None:

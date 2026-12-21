@@ -1012,11 +1012,29 @@ class Batch:
     def mark_uploaded(self) -> None:
         self._transition(BatchState.UPLOAD_PENDING, BatchState.UPLOADED)
         
+    def set_aside_module(self, slot_number: int, reason: str) -> None:
+        """Put a module whose QR was scanned on HOLD, to be kept apart.
+
+        Used for a supplier duplicate (a second module printed with a QR
+        already used): whatever its test result, it is not passed and is
+        not counted in any Batch Code. Its addresses are already used and
+        are never handed out again.
+        """
+        if self.state not in {BatchState.QR_SCANNING, BatchState.QR_BOUND}:
+            raise InvalidBatchTransition("A module can be set aside only while its QR is scanned")
+        slot = self._get_slot(slot_number)
+        if not slot.module_qr:
+            raise InvalidBatchTransition(f"Slot {slot_number} has no module QR yet")
+        text = reason.strip()
+        if slot.is_held and slot.hold_reason and text not in slot.hold_reason:
+            text = f"{slot.hold_reason}; {text}"
+        slot.place_on_hold(text)
+
     def place_on_hold(self, reason: str) -> None:
         text = reason.strip()
         if not text:
             raise ValueError("hold reason cannot be empty")
-            
+
         self.hold_reason = text
         self.state = BatchState.HOLD
         

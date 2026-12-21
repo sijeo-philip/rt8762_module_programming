@@ -93,6 +93,8 @@ Each step says who does it:
 | **Temporary Stock MAC** | In Stock + Pricol mode only: the same short list of addresses (one per slot) used on every batch, only until the Pricol MAC is written. It is never reported to the Box. |
 | **RESTART TRAY** | Starts the batch again from the first step with the same modules and the **same MAC addresses**. Possible at any step until the last QR is scanned (the tray then completes by itself). |
 | **RETRY FAILED** | Repeats the failed step on **all** failed or NOT DETECTED slots together, while the modules that passed wait for the next step. Press it as many times as needed ([C7](#retry-a-failed-slot)). The station never retries by itself. |
+| **Repeated QR** | A QR label the Box or this station already knows on another MAC. The Supervisor says why: **User defect** (the same module programmed again; the Box records it as *re-programmed*) or **Manufacturer defect** (the supplier printed the same QR on a second module; the module is put on hold and set aside; the Box records it as a *supplier duplicate*). |
+| **Reprogramming session** | A session the Supervisor starts with **Reprogramming session** ticked: the whole batch is being programmed again, so repeated QRs are allowed and every module is reported as re-programmed. |
 | **Hold / LINE STOPPED** | The station refuses to continue until a Supervisor checks a problem and clears it with their phone number and PIN ([C10](#c10-line-stopped-holds-operator--supervisor)). |
 
 ---
@@ -430,11 +432,12 @@ Operators can run batches only while a production session is open. Open one at t
    - **"I have identified the jig and confirm the COM-port-to-slot bindings"**
    - **"I confirm the approved Golden Rig binding"**
 5. Under **Batch Code**, set the **Batch Code threshold**: how many **passed** modules go into one Batch Code (for example `100`). It cannot be changed until the session is closed.
-6. Press **Start production session**.
+6. Under **Reprogramming**, tick **Reprogramming session** only if the **whole batch is being programmed again** (modules that already carry QR labels known to the Box). The station asks you to confirm. For this session a QR scanned again does not stop the line, and every module is reported to the Box as re-programmed. Leave it unticked for normal production: then each repeated QR stops the line for your decision ([C10](#c10-line-stopped-holds-operator--supervisor)). It cannot be changed until the session is closed.
+7. Press **Start production session**.
    - The station contacts the Golden Rig and checks that it shows **exactly** the approved certificate.
    - Success: *"Production session started. Operators may now log in."* and **Session OPEN since …** in green.
    - If it fails, the reason is shown in red (see [D. Problems](#d-problems-and-what-to-do)).
-7. Give the Operator the **starting Batch Code** for this shift (for example `S5A01`). Press **Log out**; the Operator then logs in on the login screen and enters it ([C7](#batch-code)).
+8. Give the Operator the **starting Batch Code** for this shift (for example `S5A01`). Press **Log out**; the Operator then logs in on the login screen and enters it ([C7](#batch-code)).
 
 **If something changes during the shift** (a slot binding or the rig binding), the Session page shows the problem in red. Once you have checked it, press **Re-confirm changed configuration** and give a reason.
 
@@ -628,17 +631,19 @@ Use the table in [B3](#b3-changes-to-the-rig-that-need-re-approval) to decide wh
 
 When the line is on hold, the **hold screen** opens at once over the whole application. It has no Cancel and cannot be closed: nothing can be done on the station until a Supervisor clears the hold. The top bar also shows a red **LINE STOPPED - Clear hold** button, **Check station** shows **Station hold** in red, and no new batch can start. The hold stays after a restart. **Only a Supervisor (or Admin) can clear it**, with their own phone number and PIN; the Box checks the PIN, so the Box must be reachable.
 
-There are three kinds of hold:
+There are three kinds of hold, and one decision that does not stop the line:
 
 | Hold | Why | What the Operator does | What the Supervisor does |
 |---|---|---|---|
 | **Box hold** (window title *"Line stopped by the box"*) | After a report, the Box rejected a module: its MAC is already on another module, or the MAC was never given to this station. A hold can also be set from the Box console. | Take the listed modules out, keep them apart, call the Supervisor. | Read the reason and the list of rejected modules. For a MAC already on another module, the list also names the **earlier module made at this station with that MAC** (its QR, tray, slot, Batch Code, and how many modules back), if there is one: find it and set it apart too. Make sure they are set apart. What happens to them is decided on the Box console. Then clear the hold. |
-| **QR scanned again** (window title *"Line stopped: QR scanned again"*) | A QR label that is already linked to a module made at this station was scanned again in a new batch. The module would get a **new** MAC under the **same** QR. | Leave the module in its slot. Stop scanning and call the Supervisor. | Check the module; the hold screen names the earlier module with this QR and how many modules back it was. **Re-worked module:** clear the hold and tell the Operator to scan the same QR again. It is then linked to the module's new MAC, and the Box records the module as re-programmed, with a note naming the earlier module (tray, slot, MAC, Batch Code, how many modules back). **Wrong label:** clear the hold, put the correct label on the module, and have that one scanned. |
+| **QR scanned again** (window title *"Line stopped: QR scanned again"*) | A QR label that is already linked to a module made at this station was scanned again in a new batch (not in a reprogramming session). The module would get a **new** MAC under the **same** QR. | Leave the module in its slot. Stop scanning and call the Supervisor. | Check the module; the hold screen names the earlier module with this QR and how many modules back it was. Choose the reason in **Reason / defect**. **User defect** (the same module programmed again): clear the hold and tell the Operator to scan the same QR again. It is linked to the module's new MAC, and the Box records it as re-programmed, with a note naming the earlier module. **Manufacturer defect** (the supplier printed this QR on a second module): clear the hold and have the QR scanned again; the slot goes **on HOLD** with *"supplier duplicate"*: set that module aside with the rejects. The Box records it as a supplier duplicate. **Wrong label:** choose either reason, clear the hold, put the correct label on the module, and have that one scanned. |
 | **Batch Code not accepted** (window title *"Line stopped: Batch Code not accepted"*) | A finished module's Batch Code is missing or not 1 to 64 printable ASCII characters, so it cannot be reported to the Box. Nothing more is reported until it is corrected. | Stop and call the Supervisor. | Type the correct Batch Code for each listed module in **Corrected Batch Code** (or type it once and press **Fill all**), then your phone number and PIN, and press **Correct Batch Codes and clear hold**. The waiting trays are reported straight away. Every correction is recorded with the old and new code. |
+
+| **QR already used on another module** (amber, window title *"QR already used on another module - Supervisor decision needed"*) | After a report, the Box found the module's QR already on another MAC, usually a module made at another station. The Box keeps the new module aside. **The line does not stop.** | Keep the listed modules apart and call the Supervisor; carry on with the next batch. | The screen shows the module holding the QR now (MAC, station, Batch Code, first reported, state). Choose **Reason / defect** for each: **User defect** sends the module to the Box again as re-programmed; **Manufacturer defect** leaves it set aside as a supplier duplicate. Type your phone number and PIN and press **Record decision**. **Later** closes the screen; the amber **QR decision needed** button in the top bar opens it again. |
 
 **To clear a hold** 🔵
 1. The hold screen is already open (or press **LINE STOPPED - Clear hold** in the top bar, or **Clear hold** in **Station configuration → Box**).
-2. Read the reason and the listed modules or QRs. For a Batch Code hold, type the corrected codes.
+2. Read the reason and the listed modules or QRs. For a repeated QR, choose **User defect** or **Manufacturer defect** in **Reason / defect** for every QR (the hold is not cleared until each has a reason). For a Batch Code hold, type the corrected codes.
 3. Type **your own** phone number and PIN, then press **Clear hold** (or **Correct Batch Codes and clear hold**).
 4. The message **Hold cleared** appears and the red button disappears. Every clearing is recorded with your phone number.
 

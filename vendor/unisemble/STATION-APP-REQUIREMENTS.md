@@ -1,4 +1,4 @@
-SDK version 7.0.0
+SDK version 8.0.0
 
 # Station Application Requirements
 
@@ -22,7 +22,7 @@ The box backs this up: it rejects an address that is already on another module, 
 - the reserve block, if one is held;
 - the position reached in the current block (how many addresses are used);
 - the promote still owed to the box, if any;
-- finished modules not yet reported (QR, MAC, passed, note, batch ID).
+- finished modules not yet reported (QR, MAC, passed, note, batch ID, repeated QR flag).
 
 **R2 — One document, one atomic write.** All of R1 is written together as one document in one crash-safe write: never split across files written separately.
 
@@ -57,17 +57,19 @@ The box backs this up: it rejects an address that is already on another module, 
 
 **R13 — The line does not wait on the box.** Reports are sent without stopping the jig (normally from a worker thread). While the box is unreachable the line keeps running on the current block and then the reserve; when both are used up it stops with an operator message and never invents an address.
 
+**R14 — A repeated QR.** A module whose QR the application knows is already used is reported with `repeated_qr` (`"reprogrammed"` or `"supplier_duplicate"`), as the operator decided. A `"qr_already_used"` refusal does not stop the line: the supervisor sees the original's details and decides; for "the same module programmed again" the same module is sent again with `repeated_qr="reprogrammed"`; for "supplier duplicate" nothing more is sent. Modules in `set_aside` (and `qr_already_used` modules not re-sent) are kept apart and never counted as good or failed.
+
 ## 6. Holds
 
-**R14 — A hold stops new trays.** When a report answers `on_hold`, the application starts no new tray until the hold is cleared. Trays already in progress may finish and be reported. Rejected modules are shown to the operator (QR, MAC, reason in plain words) and kept apart.
+**R15 — A hold stops new trays.** When a report answers `on_hold`, the application starts no new tray until the hold is cleared. Trays already in progress may finish and be reported. Rejected modules are shown to the operator (QR, MAC, reason in plain words) and kept apart.
 
-**R15 — A hold survives a restart.** The application saves that it is on hold and opens the hold screen again after a restart.
+**R16 — A hold survives a restart.** The application saves that it is on hold and opens the hold screen again after a restart.
 
-**R16 — Only the supervisor's phone and PIN clear a hold at the station.** The hold screen asks for them and calls `clear_hold()`; the line restarts only on `True`.
+**R17 — Only the supervisor's phone and PIN clear a hold at the station.** The hold screen asks for them and calls `clear_hold()`; the line restarts only on `True`.
 
 ## 7. Lost or copied state
 
-**R17 — Redraw, never resume.** If the saved state is lost, damaged, restored from a backup or copied from another PC, the application abandons every block it held, gets a fresh block, and never rebuilds a position from any source (guide 4.11). A restored backup does not know the addresses programmed since it was taken.
+**R18 — Redraw, never resume.** If the saved state is lost, damaged, restored from a backup or copied from another PC, the application abandons every block it held, gets a fresh block, and never rebuilds a position from any source (guide 4.11). A restored backup does not know the addresses programmed since it was taken.
 
 ## 8. Acceptance checklist
 
@@ -79,8 +81,9 @@ The box backs this up: it rejects an address that is already on another module, 
 - [ ] One reserve at low water; switching and owed promote in one write; owed promote re-sent after restart (R8–R10).
 - [ ] Every programmed module reported once, passed or failed (R11).
 - [ ] Box unplugged: line runs on through the reserve, modules kept and reported once the box returns, stop with a message when addresses run out (R12, R13).
-- [ ] Rejected module stops new trays, survives restart, cleared only by a supervisor's phone and PIN (R14–R16).
-- [ ] Copied or restored state redraws (R17).
+- [ ] Repeated QR: sent with the operator's `repeated_qr`, the flag kept across a restart; a `qr_already_used` refusal does not stop the line; set-aside modules kept apart (R1, R14).
+- [ ] Rejected module stops new trays, survives restart, cleared only by a supervisor's phone and PIN (R15–R17).
+- [ ] Copied or restored state redraws (R18).
 
 ## 9. Points for the application team to confirm
 

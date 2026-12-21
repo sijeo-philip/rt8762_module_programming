@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unisemble-client"
+version = "8.0.0"
+description = "Station-facing Python SDK for the UnisemBLE box: login, request_block, promote_block, one report() per finished tray (batch_id required; repeated_qr for a repeated QR), clear_hold, logout."
+requires-python = ">=3.9"
+dependencies = []  # dependency-free: transport uses the stdlib (urllib)
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

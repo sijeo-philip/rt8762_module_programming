@@ -1,9 +1,9 @@
-SDK version 7.0.0
+SDK version 8.0.0
 
 # Station Application Developer Guide
 
 **Reader:** a Python developer at Unisem building the station application, who has not seen this system before.
-**SDK:** `unisemble_client` 7.0.0, for the 7.0 box. A station on an older SDK does not work with a 7.0 box, and a 7.0 station does not work with an older box: upgrade the box and every station together.
+**SDK:** `unisemble_client` 8.0.0, for the 8.0 box. A station on an older SDK does not work with an 8.0 box, and an 8.0 station does not work with an older box: upgrade the box and every station together.
 **Status:** describes the SDK and box as built.
 
 Contents:
@@ -17,6 +17,7 @@ Contents:
 7. Appendix: HTTP wire format (for non-Python clients)
 8. Appendix: Changes from 5.x
 9. Appendix: What changed in 7.0
+10. Appendix: What changed in 8.0
 
 The rules a production station application keeps (for design reviews and acceptance testing) are in [STATION-APP-REQUIREMENTS.md](STATION-APP-REQUIREMENTS.md).
 
@@ -70,7 +71,7 @@ The station talks to the box at only a few moments:
 | The master-range name for each product | Box console → **Pools**. |
 
 ```bash
-pip install unisemble_client-7.0.0-py3-none-any.whl
+pip install unisemble_client-8.0.0-py3-none-any.whl
 python unisem-station-src/examples/jig_cycle.py --demo     # runs against an in-memory demo box
 ```
 
@@ -93,6 +94,7 @@ classDiagram
         +bool passed
         +str note
         +str batch_id
+        +str repeated_qr
     }
     class UnisembleClient {
         +UnisembleClient(box_url, station_key)
@@ -120,9 +122,15 @@ classDiagram
     class ReportResult {
         +list accepted
         +list reprogrammed
+        +list set_aside
         +list rejected
         +bool on_hold
         +str hold_reason
+    }
+    class Rejected {
+        +Module module
+        +str reason
+        +OriginalRecord original
     }
     class UnisembleError
     class ClientBusy
@@ -147,6 +155,7 @@ classDiagram
     UnisembleClient ..> Block : you get back
     UnisembleClient ..> ReportResult : you get back
     ReportResult o-- Module : your modules, sorted
+    ReportResult o-- Rejected
     UnisembleClient ..> UnisembleError : raises
     UnisembleError <|-- ClientBusy
     UnisembleError <|-- BoxUnreachable
@@ -270,27 +279,33 @@ result = client.report([
 ])
 ```
 
-Every module that had an address programmed into it goes in, passed or failed. `note` is free text for a person reading the record later. A report may hold modules from several trays (see 4.9).
+Every module that had an address programmed into it goes in, passed or failed. `note` is free text for a person reading the record later. A report may hold modules from several trays, up to 500 modules (see 4.9).
 
 Every module carries its **batch ID**: the production batch it belongs to, e.g. `"S5A01"` (station S5A, batch 01). It is required. It is free text, 1 to 64 printable ASCII characters (letters, digits, spaces, punctuation); surrounding spaces are removed. A module with no batch ID, or one that breaks that rule, raises `InvalidBatchIdError` before anything is sent, naming the module's QR; nothing is reported and the client is ready for the next call. Pass it by name (`batch_id="S5A01"`). The batch ID shows on every trace screen and report, beside the module's week (WWYY, the week of the year it was first reported).
 
-A module keeps the batch ID and week of its **first** report. A re-test reported later in another batch keeps the module's first batch ID (the re-test's batch is still recorded with that report). A re-programmed module (same QR, new address) keeps the batch ID and week of the module it replaced.
+A module keeps the batch ID and week of its **first** report. A re-test reported later in another batch keeps the module's first batch ID (the re-test's batch is still recorded with that report). A re-programmed module (same QR, new address) is a new record: it takes the batch ID and week of the report that carries it.
+
+**A QR the box already has on another address.** A module whose QR may already be in use carries `repeated_qr`: `None` (nothing to say), `"reprogrammed"` or `"supplier_duplicate"`. Section 4.12 explains when each applies, with the box's answer for every case.
 
 The client gives each `report()` call an id and re-sends it if the answer is lost. Sending the same report again returns the same answer.
 
 ### 4.7 Handling the result
 
-The result sorts the application's own `Module` objects into three lists:
+The result sorts the application's own `Module` objects into four lists:
 
 | List                  | Meaning                                                                                                                                               | What the application usually does                                                                 |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | `result.accepted`     | The box recorded the module with this address. A failed module is recorded too, as failed.                                                            | Nothing more.                                                                                     |
-| `result.reprogrammed` | The box already had this QR with a different address. It recorded the new address and marked the old one as unused.                                   | Nothing more; normal when a module is re-programmed after a fault.                                |
-| `result.rejected`     | `(module, reason)` pairs. `"duplicate"`: the address is already on another module. `"not_this_station"`: the address was never given to this station. | Shows the operator which module, and keeps it apart. The box has already put the station on hold. |
+| `result.reprogrammed` | Sent with `repeated_qr="reprogrammed"`: the box recorded the new address and marked the old one as unused.                                            | Nothing more; normal when a module is re-programmed after a fault.                                |
+| `result.set_aside`    | The module is recorded as kept aside: a supplier duplicate, counted in no batch. The original is untouched.                                            | Keeps the module apart. No hold.                                                                  |
+| `result.rejected`     | `Rejected(module, reason, original)`. `"duplicate"`: the address is already on another module. `"not_this_station"`: the address was never given to this station. `"qr_already_used"`: the QR is live on another address (`original` gives its `mac`, `station`, `first_reported_at`, `batch_id`, `state`); the module is already kept aside. | `duplicate` / `not_this_station`: shows the operator which module, and keeps it apart; the box has already put the station on hold. `qr_already_used`: asks the supervisor (no hold): re-programmed → send the module again with `repeated_qr="reprogrammed"`; supplier duplicate → nothing more (4.12). |
 
 ```python
-for module, reason in result.rejected:
-    show_rejected(module.qr, module.mac, reason)
+for r in result.rejected:
+    if r.reason == "qr_already_used":
+        ask_supervisor(r.module, r.original)   # re-programmed, or supplier duplicate?
+    else:
+        show_rejected(r.module.qr, r.module.mac, r.reason)
 if result.on_hold:
     open_hold_screen(result.hold_reason)
 ```
@@ -301,6 +316,7 @@ if result.on_hold:
 |---|---|
 | `duplicate` | "This address is already on another module. Two modules must never share an address. Take this module out and keep it apart." |
 | `not_this_station` | "This address was never given to this station. Take this module out and keep it apart." |
+| `qr_already_used` | "This QR is already on another module. The module is kept aside. Supervisor: was it re-programmed, or is it a supplier duplicate?" |
 
 ### 4.8 The hold screen and `clear_hold`
 
@@ -326,21 +342,26 @@ Clearing the hold at the station does not decide what happens to a rejected modu
 
 The SDK retries a call that gets no answer for about 20 seconds, then raises `BoxUnreachable`. During that time the client is **busy**: any other call on it raises `ClientBusy` at once, without sending anything.
 
-This is why the application normally runs `report()` on a worker thread and does not wait for it. The jig keeps going. Modules finished while the client is busy, or while the box is unreachable, are kept by the application and sent together in the next `report()`:
+This is why the application normally runs `report()` on a worker thread and does not wait for it. The jig keeps going. Modules finished while the client is busy, or while the box is unreachable, are kept by the application and sent once the box answers. A report holds at most 500 modules (`MAX_MODULES_PER_REPORT`); a longer outage can leave more than that, so the application sends them in several reports of up to 500 each. A `report()` with more than 500 raises `Refused("bad_request")` before anything is sent.
 
 ```python
+from unisemble_client.client import MAX_MODULES_PER_REPORT   # 500
+
 def send_pending():
-    batch = list(state.pending)                 # finished, not yet reported
-    try:
-        result = client.report(batch)
-    except (errors.ClientBusy, errors.BoxUnreachable):
-        return                                  # keep them; try again after the next tray
-    except errors.SessionExpired:
-        ask_operator_to_log_in()                # keep them; they are sent after the next login
-        return
-    state.pending = state.pending[len(batch):]
-    save_state(state)
-    handle(result)
+    while state.pending:                            # finished, not yet reported
+        batch = state.pending[:MAX_MODULES_PER_REPORT]
+        try:
+            result = client.report(batch)
+        except (errors.ClientBusy, errors.BoxUnreachable):
+            return                                  # keep the rest; try again after the next tray
+        except errors.SessionExpired:
+            ask_operator_to_log_in()                # keep the rest; they are sent after the next login
+            return
+        state.pending = state.pending[len(batch):]
+        save_state(state)
+        handle(result)
+        if result.on_hold:
+            return                                  # the rest are sent once the hold is cleared
 ```
 
 After `BoxUnreachable` the box may or may not have recorded those modules. Sending them again is safe: a module the box already has comes back `accepted`.
@@ -375,6 +396,395 @@ save_state(state)
 
 The block it gets may be one the box files as a reserve; the application can program from it straight away. The next time it asks for a reserve, the box answers `reserve_already_held` again; the application promotes as above and asks once more. The old blocks' unused addresses are lost, which is acceptable; re-using any is not.
 
+### 4.12 A repeated QR code
+
+**Why a QR can repeat.** The box treats a module's QR label as the module's identity, so it expects to see each QR on one MAC address. On a real floor a QR comes back in three ways. The label supplier printed the same QR twice, so two different modules carry it. A module that was already programmed is put on the jig again by mistake and gets a second MAC address. Or a whole batch is programmed again, for example for another client.
+
+**What the box does if the application says nothing.** The application reads the QR after programming, so by the time a repeated QR is noticed the new MAC address is already used and must still be reported. If the QR is in use on another address and the module is reported with nothing said, the box does not guess. It records the new module as **kept aside**: not counted in any batch or as production, and the original module is not touched. It returns the module in `result.rejected` with the reason `"qr_already_used"` and the original's details, so a supervisor can decide. The station is not put on hold.
+
+**The one field.** When the application knows what happened, it says so in the module's `repeated_qr`: `"reprogrammed"` (the same module, programmed again; the new address replaces the old one) or `"supplier_duplicate"` (a second module with a QR already used; keep it aside). Usually the application knows when its own records show the QR was already programmed at this station, and the operator says which it is. When the original was programmed at another station, the application usually does not know; it sends nothing, and the `"qr_already_used"` answer brings the question to the supervisor.
+
+#### The eight cases
+
+Every example below was run against a box with two stations, STN-03 and STN-04, and the output under each is what the box returned. `show()` only prints the result.
+
+```python
+from unisemble_client import UnisembleClient, Module
+
+client = UnisembleClient("http://<box-host>:3001", "<STN-03 station key>")         # station STN-03
+other_station = UnisembleClient("http://<box-host>:3001", "<STN-04 station key>")  # station STN-04
+client.login("+919899900001", "135246")
+other_station.login("+919899900001", "135246")
+print(client.request_block(200, "PRICOL-8762C"))
+print(other_station.request_block(200, "PRICOL-8762C"))
+
+def show(result):
+    for name in ("accepted", "reprogrammed", "set_aside"):
+        for m in getattr(result, name):
+            print(f"{name:<13} {m.qr} {m.mac}")
+    for r in result.rejected:
+        print(f"{'rejected':<13} {r.module.qr} {r.module.mac} {r.reason}")
+        if r.original:
+            print(f"{'':<13} {r.original}")
+    print("on_hold:", result.on_hold, result.hold_reason or "")
+```
+```
+Block(block_id=1, first_mac='F05ECD000000', last_mac='F05ECD0000C7', size=200, master_range='PRICOL-8762C')
+Block(block_id=2, first_mac='F05ECD0000C8', last_mac='F05ECD00018F', size=200, master_range='PRICOL-8762C')
+```
+
+**Case 1: a new module.**
+
+- *On the floor:* a module with a QR the box has never seen is programmed and passes.
+- *The application sends* a plain report:
+  ```python
+  result = client.report([
+      Module(qr="U2651700001", mac="F05ECD000000", passed=True, batch_id="S03-01"),
+  ])
+  show(result)
+  ```
+- *The box returns:*
+  ```
+  accepted      U2651700001 F05ECD000000
+  on_hold: False
+  ```
+- *Next:* nothing.
+
+**Case 2: a re-test.**
+
+- *On the floor:* a module fails, is tested again on the jig with the same address, and passes.
+- *The application sends* the same QR and the same MAC again. `repeated_qr` is not needed: same QR on the same address is a re-test.
+  ```python
+  result = client.report([
+      Module(qr="U2651700002", mac="F05ECD000001", passed=False, note="RF low", batch_id="S03-01"),
+  ])
+  show(result)
+  # ... the module is re-tested on the jig, same address, and passes:
+  result = client.report([
+      Module(qr="U2651700002", mac="F05ECD000001", passed=True, batch_id="S03-01"),
+  ])
+  show(result)
+  ```
+- *The box returns:*
+  ```
+  accepted      U2651700002 F05ECD000001
+  on_hold: False
+  accepted      U2651700002 F05ECD000001
+  on_hold: False
+  ```
+- *Next:* nothing. The module's record now shows the passing result.
+
+**Case 3: a supplier duplicate, the original made at this station.**
+
+- *On the floor:* the operator scans a QR this station has already programmed, and the first module is still there. Two modules, one label.
+- *The application sends* the second module with `repeated_qr="supplier_duplicate"`:
+  ```python
+  result = client.report([
+      Module(qr="U2651700003", mac="F05ECD000002", passed=True, batch_id="S03-01"),
+  ])
+  show(result)
+  # ... a second module with the same printed QR is programmed at this station:
+  result = client.report([
+      Module(qr="U2651700003", mac="F05ECD000003", passed=True, batch_id="S03-01",
+             repeated_qr="supplier_duplicate"),
+  ])
+  show(result)
+  ```
+- *The box returns:*
+  ```
+  accepted      U2651700003 F05ECD000002
+  on_hold: False
+  set_aside     U2651700003 F05ECD000003
+  on_hold: False
+  ```
+- *Next:* keep the second module apart. It is not shipped under this QR. It may later get a new label and be programmed again (case 8). The first module is untouched.
+
+**Case 4: a supplier duplicate, the original made at another station.**
+
+- *On the floor:* STN-04 programmed a module. A second module with the same printed QR reaches STN-03, which has no record of that QR.
+- *The application sends* a plain report; it has nothing to say:
+  ```python
+  result = other_station.report([
+      Module(qr="U2651700004", mac="F05ECD0000C8", passed=True, batch_id="S04-01"),
+  ])
+  show(result)
+  # ... a second module with the same printed QR is programmed at STN-03,
+  #     which has never seen this QR:
+  result = client.report([
+      Module(qr="U2651700004", mac="F05ECD000004", passed=True, batch_id="S03-01"),
+  ])
+  show(result)
+  ```
+- *The box returns* a refusal with the original's details. The new module is already recorded as kept aside. No hold.
+  ```
+  accepted      U2651700004 F05ECD0000C8
+  on_hold: False
+  rejected      U2651700004 F05ECD000004 qr_already_used
+                OriginalRecord(mac='F05ECD0000C8', station='STN-04', first_reported_at='2026-12-17T23:51:26+05:30', batch_id='S04-01', state='confirmed')
+  on_hold: False
+  ```
+- *Next:* show the supervisor the original: its address, station, when it was first reported, its batch and its state. If the supervisor says **supplier duplicate**, there is nothing more to send; keep the module apart. Sending it again, with or without `repeated_qr="supplier_duplicate"`, is harmless:
+  ```python
+  result = client.report([
+      Module(qr="U2651700004", mac="F05ECD000004", passed=True, batch_id="S03-01"),
+  ])
+  show(result)
+  result = client.report([
+      Module(qr="U2651700004", mac="F05ECD000004", passed=True, batch_id="S03-01",
+             repeated_qr="supplier_duplicate"),
+  ])
+  show(result)
+  ```
+  ```
+  rejected      U2651700004 F05ECD000004 qr_already_used
+                OriginalRecord(mac='F05ECD0000C8', station='STN-04', first_reported_at='2026-12-17T23:51:26+05:30', batch_id='S04-01', state='confirmed')
+  on_hold: False
+  set_aside     U2651700004 F05ECD000004
+  on_hold: False
+  ```
+  If the supervisor says it is **the same module, programmed again**, see case 6.
+
+**Case 5: a module programmed again by mistake, at the same station.**
+
+- *On the floor:* a module this station already programmed is put on the jig again and gets a new address. The application sees the QR in its own records and the operator confirms it is the same module.
+- *The application sends* it with `repeated_qr="reprogrammed"`:
+  ```python
+  result = client.report([
+      Module(qr="U2651700005", mac="F05ECD000005", passed=True, batch_id="S03-01"),
+  ])
+  show(result)
+  # ... the same module is put on the jig again by mistake and gets a new address:
+  result = client.report([
+      Module(qr="U2651700005", mac="F05ECD000006", passed=True, batch_id="S03-02",
+             repeated_qr="reprogrammed"),
+  ])
+  show(result)
+  ```
+- *The box returns:*
+  ```
+  accepted      U2651700005 F05ECD000005
+  on_hold: False
+  reprogrammed  U2651700005 F05ECD000006
+  on_hold: False
+  ```
+- *Next:* nothing. The new address is now the module's. The old address is marked not in use and is never handed out again. The module now belongs to the batch of this report (`S03-02`); the old record keeps its own.
+
+**Case 6: a module programmed again by mistake, the original made at another station.**
+
+- *On the floor:* a module programmed at STN-04 is programmed again at STN-03, which has no record of it.
+- *The application sends* a plain report, gets `"qr_already_used"`, asks the supervisor, and on "the same module" sends the **same** module again with `repeated_qr="reprogrammed"`:
+  ```python
+  result = other_station.report([
+      Module(qr="U2651700006", mac="F05ECD0000C9", passed=True, batch_id="S04-01"),
+  ])
+  show(result)
+  # ... the same module is programmed again at STN-03, which knows nothing of it:
+  module = Module(qr="U2651700006", mac="F05ECD000007", passed=True, batch_id="S03-02")
+  result = client.report([module])
+  show(result)
+  # ... the supervisor looks at the original and says: the same module, programmed again.
+  import dataclasses
+  result = client.report([dataclasses.replace(module, repeated_qr="reprogrammed")])
+  show(result)
+  ```
+- *The box returns:*
+  ```
+  accepted      U2651700006 F05ECD0000C9
+  on_hold: False
+  rejected      U2651700006 F05ECD000007 qr_already_used
+                OriginalRecord(mac='F05ECD0000C9', station='STN-04', first_reported_at='2026-12-17T23:51:27+05:30', batch_id='S04-01', state='confirmed')
+  on_hold: False
+  reprogrammed  U2651700006 F05ECD000007
+  on_hold: False
+  ```
+- *Next:* nothing. The module that was kept aside at the first report is now the live one; the address at STN-04 is marked not in use. Keep the module's batch ID unchanged when sending it again.
+
+**Case 7: a whole batch programmed again for another client.**
+
+- *On the floor:* batch `S04-07`, made at STN-04, is programmed again at STN-03 with new addresses and a new batch ID for another client.
+- *The application sends* every module with `repeated_qr="reprogrammed"` and the new batch ID:
+  ```python
+  result = other_station.report([
+      Module(qr="U2651700701", mac="F05ECD0000CA", passed=True, batch_id="S04-07"),
+      Module(qr="U2651700702", mac="F05ECD0000CB", passed=True, batch_id="S04-07"),
+      Module(qr="U2651700703", mac="F05ECD0000CC", passed=False, note="AT test: no RF", batch_id="S04-07"),
+  ])
+  show(result)
+  # ... the whole batch is reprogrammed at STN-03 for another client:
+  result = client.report([
+      Module(qr="U2651700701", mac="F05ECD000008", passed=True, batch_id="S03-CLIENTB",
+             repeated_qr="reprogrammed"),
+      Module(qr="U2651700702", mac="F05ECD000009", passed=True, batch_id="S03-CLIENTB",
+             repeated_qr="reprogrammed"),
+      Module(qr="U2651700703", mac="F05ECD00000A", passed=True, batch_id="S03-CLIENTB",
+             repeated_qr="reprogrammed"),
+  ])
+  show(result)
+  ```
+- *The box returns:*
+  ```
+  accepted      U2651700701 F05ECD0000CA
+  accepted      U2651700702 F05ECD0000CB
+  accepted      U2651700703 F05ECD0000CC
+  on_hold: False
+  reprogrammed  U2651700701 F05ECD000008
+  reprogrammed  U2651700702 F05ECD000009
+  reprogrammed  U2651700703 F05ECD00000A
+  on_hold: False
+  ```
+- *Next:* nothing. On the box console's batch report, `S03-CLIENTB` now shows 3 modules, 3 passed, and `S04-07` stays listed with 0 modules: its old records are not in use.
+
+**Case 8: a kept-aside module gets a new label.**
+
+- *On the floor:* the module kept aside in case 3 gets a new QR label and is programmed again with a new address.
+- *The application sends* a plain report. To the box it is a new module:
+  ```python
+  # The module kept aside in case 3 (U2651700003 on F05ECD000003) gets a new
+  # QR label and is programmed again with a new address:
+  result = client.report([
+      Module(qr="U2651700801", mac="F05ECD00000B", passed=True, batch_id="S03-02"),
+  ])
+  show(result)
+  ```
+- *The box returns:*
+  ```
+  accepted      U2651700801 F05ECD00000B
+  on_hold: False
+  ```
+- *Next:* nothing. The kept-aside record on the old address stays as it was.
+
+  The module must get a **new address** with its new label. Reporting the new label on the old address makes two QRs share one address, which is an address problem, not a repeated QR, and stops the line until a supervisor clears it:
+  ```python
+  # Wrong: the new label reported on the old address, without programming a new one.
+  result = client.report([
+      Module(qr="U2651700802", mac="F05ECD000003", passed=True, batch_id="S03-02"),
+  ])
+  show(result)
+  # ... the supervisor takes the module out and clears the hold at the station:
+  print(client.clear_hold("+919899900002", "135246"))
+  ```
+  ```
+  rejected      U2651700802 F05ECD000003 duplicate
+  on_hold: True Address F05ECD000003 is already on module U2651700003; it was reported again on module U2651700802 (batch S03-02). Two modules must never share an address.
+  True
+  ```
+
+#### Reference
+
+**`Module.repeated_qr`**
+
+| Value | Use it when | If the QR is in use on another address | If the box has never seen the QR |
+|---|---|---|---|
+| `None` (default) | Nothing to say. | Kept aside; `rejected` with `"qr_already_used"` and `original`. | `accepted`, a new module. |
+| `"reprogrammed"` | The same module, programmed again with a new address. | `reprogrammed`: the new address replaces the old one; the old one is marked not in use. | `accepted`, a new module. |
+| `"supplier_duplicate"` | A second module printed with a QR already used. | `set_aside`: kept aside; the original is untouched. | `set_aside`: kept aside anyway. |
+
+Any other value (including `"Reprogrammed"`) raises `ValueError` before anything is sent:
+
+```python
+try:
+    client.report([Module(qr="U2651700009", mac="F05ECD00000C", passed=True,
+                           batch_id="S03-02", repeated_qr="Reprogrammed")])
+except ValueError as e:
+    print("ValueError:", e)
+```
+```
+ValueError: Module U2651700009: repeated_qr must be None, 'reprogrammed' or 'supplier_duplicate', got 'Reprogrammed'
+```
+
+The two "never seen" cases, as run:
+
+```python
+result = client.report([
+    Module(qr="U2651700010", mac="F05ECD00000C", passed=True, batch_id="S03-02",
+           repeated_qr="reprogrammed"),
+])
+show(result)
+result = client.report([
+    Module(qr="U2651700011", mac="F05ECD00000D", passed=True, batch_id="S03-02",
+           repeated_qr="supplier_duplicate"),
+])
+show(result)
+```
+```
+accepted      U2651700010 F05ECD00000C
+on_hold: False
+set_aside     U2651700011 F05ECD00000D
+on_hold: False
+```
+
+**`result.set_aside`.** Modules the box recorded as kept aside: the address is accounted for, the module is not counted in any batch or as production, and the original is untouched. No hold. The application keeps the module apart.
+
+**The `"qr_already_used"` refusal.** `result.rejected` holds a `Rejected(module, reason, original)`. For this reason the new module is **already** recorded as kept aside; nothing has to be sent to keep it so. `original` is an `OriginalRecord` describing the module that holds the QR now:
+
+| Field | Meaning |
+|---|---|
+| `mac` | Its address, 12 upper-case hex digits. |
+| `station` | The station that reported it, e.g. `"STN-04"`. |
+| `first_reported_at` | When it was first reported, ISO 8601 with the site's offset, e.g. `"2026-12-17T23:51:26+05:30"`. |
+| `batch_id` | Its batch ID; `None` for a module reported before batch IDs existed. |
+| `state` | `"confirmed"` (passed), `"quarantined"` (failed, or held for a supervisor), `"scrapped"` (scrapped on the box console) or `"issued"` (recorded with no result yet). |
+
+For the other refusals, `"duplicate"` and `"not_this_station"`, `original` is `None`.
+
+**Two modules with the same QR in one report.** The box takes the modules in the order sent. The first becomes the original; the second is decided against it exactly as if it came in a later report:
+
+```python
+result = client.report([
+    Module(qr="U2651700012", mac="F05ECD00000E", passed=True, batch_id="S03-02"),
+    Module(qr="U2651700012", mac="F05ECD00000F", passed=True, batch_id="S03-02"),
+])
+show(result)
+```
+```
+accepted      U2651700012 F05ECD00000E
+rejected      U2651700012 F05ECD00000F qr_already_used
+              OriginalRecord(mac='F05ECD00000E', station='STN-03', first_reported_at='2026-12-17T23:52:17+05:30', batch_id='S03-02', state='confirmed')
+on_hold: False
+```
+
+**Sending again is safe.** A report sent again gets the same answer, and a kept-aside module is not recorded twice.
+
+**A repeated QR never stops the station.** None of the cases above puts the station on hold. Only an address problem does: an address already on another QR (`"duplicate"`, case 8), an address never given to this station (`"not_this_station"`), or a report that skips addresses (4.4). A supervisor can also hold the station from the box console.
+
+**What a supervisor sees on the box console.** On the **Trace** page, a kept-aside module, searched by its address, shows as NOT IN USE with its reason, e.g. `Supplier duplicate of U2651700003 (live address F05ECD000002)`. The old address of a re-programmed module also shows NOT IN USE, e.g. `Reprogrammed: replaced by F05ECD000007`. Searching by the QR shows the module that holds it now.
+
+**On the wire** (for clients not written in Python), case 4's second report:
+
+```json
+{
+  "report_id": "43e8b06c-dc0e-489d-a46c-45a7f5f24911",
+  "finished_at": "2026-12-17T18:21:26.987Z",
+  "modules": [
+    { "qr": "U2651700004", "mac": "F05ECD000004", "passed": true, "batch_id": "S03-01" }
+  ]
+}
+```
+```json
+{
+  "report_id": "43e8b06c-dc0e-489d-a46c-45a7f5f24911",
+  "results": [
+    {
+      "qr": "U2651700004",
+      "mac": "F05ECD000004",
+      "outcome": "rejected",
+      "reason": "qr_already_used",
+      "original": {
+        "mac": "F05ECD0000C8",
+        "station": "STN-04",
+        "first_reported_at": "2026-12-17T23:51:26+05:30",
+        "batch_id": "S04-01",
+        "state": "confirmed"
+      }
+    }
+  ],
+  "on_hold": false,
+  "hold_reason": null
+}
+```
+
+A module carries `"repeated_qr": "reprogrammed"` or `"supplier_duplicate"` only when it has something to say; leave the field out otherwise.
+
 ---
 
 ## 5. Class reference
@@ -397,7 +807,7 @@ A malformed `box_url` (not `http://` or `https://`, no host, or a port that is n
 | `change_pin(current_pin: str, new_pin: str)` | `User` after a forced change (it logs the person in), otherwise `None` | `WrongPin`, `AccountLocked`, `NotLoggedIn`, `Refused` (`bad_request`: new PIN not 6 digits) |
 | `request_block(size: int, master_range: str)` | `Block` | `Refused` (`master_range_unknown`, `master_range_used_up`, `reserve_already_held`, `bad_request`) |
 | `promote_block(old_block_id: int, new_block_id: int)` | `None` | `Refused` (`block_not_found`) |
-| `report(modules: list[Module])` | `ReportResult` | `SessionExpired`, `NotLoggedIn`, `Refused` (`bad_request`), `InvalidMacError`, `InvalidBatchIdError` |
+| `report(modules: list[Module])` | `ReportResult` | `SessionExpired`, `NotLoggedIn`, `Refused` (`bad_request`), `InvalidMacError`, `InvalidBatchIdError`, `ValueError` (bad `repeated_qr`) |
 | `clear_hold(phone: str, pin: str)` | `bool` | `WrongPin`, `AccountLocked` |
 | `logout()` | `None` | — |
 
@@ -408,7 +818,8 @@ Every method can also raise `ClientBusy`, `BoxUnreachable` and `Refused` (`stati
 ### 5.2 `Module`
 
 ```python
-Module(qr: str, mac: str, passed: bool, note: str | None = None, batch_id: str | None = None)
+Module(qr: str, mac: str, passed: bool, note: str | None = None, batch_id: str | None = None,
+       repeated_qr: str | None = None)
 ```
 
 One finished module, as passed to `report()`. Frozen. `batch_id` is required; it comes last, with a `None` default, only so that `Module(qr, mac, passed, note)` keeps putting the note in `note`. Always pass it by name.
@@ -420,6 +831,7 @@ One finished module, as passed to `report()`. Frozen. `batch_id` is required; it
 | `passed` | Whether the module passed the station's own process. |
 | `note` | Optional free text, up to 500 characters. |
 | `batch_id` | **Required.** The production batch, e.g. `"S5A01"`. 1 to 64 printable ASCII characters; surrounding spaces are removed. Missing or malformed: `report()` raises `InvalidBatchIdError`. |
+| `repeated_qr` | `None` (default), `"reprogrammed"` or `"supplier_duplicate"` (4.12). Any other value: `report()` raises `ValueError`. |
 
 ### 5.3 `Block`
 
@@ -440,11 +852,12 @@ The box's answer to `report()`.
 |---|---|
 | `accepted` | `list[Module]` — recorded. |
 | `reprogrammed` | `list[Module]` — recorded with a new address; the old address is marked unused. |
-| `rejected` | `list[tuple[Module, str]]` — not recorded; the reason is `"duplicate"` or `"not_this_station"`. |
+| `set_aside` | `list[Module]` — recorded as kept aside (a supplier duplicate, counted in no batch; 4.12). |
+| `rejected` | `list[Rejected]` — `module`, `reason` (`"duplicate"`, `"not_this_station"` or `"qr_already_used"`) and `original`: an `OriginalRecord(mac, station, first_reported_at, batch_id, state)` for `"qr_already_used"`, else `None`. A `qr_already_used` module is already kept aside at the box. |
 | `on_hold` | `bool` — the station has an open hold. |
 | `hold_reason` | `str` or `None` — why, in words. |
 
-Every module sent appears in exactly one list, as the same object the application passed in, in the order sent.
+Every module sent appears in exactly one list, as the same object the application passed in (in `Rejected.module` for a refusal), in the order sent.
 
 ### 5.5 `User`
 
@@ -468,7 +881,7 @@ The person logged in. Returned by `login()`, and by `change_pin()` when it logs 
 
 ## 6. Errors
 
-All SDK errors derive from `UnisembleError`, except `InvalidMacError` (a `ValueError`, for a MAC that is not 12 hex digits), `InvalidBatchIdError` (a `ValueError`, for a module whose `batch_id` is missing or not 1 to 64 printable ASCII characters; the message names the module's QR, e.g. `Module U2610300002: batch_id is required`) and the plain `ValueError` the constructor raises for a malformed `box_url`. Both are raised before anything is sent.
+All SDK errors derive from `UnisembleError`, except `InvalidMacError` (a `ValueError`, for a MAC that is not 12 hex digits), `InvalidBatchIdError` (a `ValueError`, for a module whose `batch_id` is missing or not 1 to 64 printable ASCII characters; the message names the module's QR, e.g. `Module U2610300002: batch_id is required`), the plain `ValueError` the constructor raises for a malformed `box_url`, and the plain `ValueError` `report()` raises for a `repeated_qr` that is not `None`, `"reprogrammed"` or `"supplier_duplicate"`. All are raised before anything is sent.
 
 | Error | Meaning | What the application usually does |
 |---|---|---|
@@ -503,7 +916,7 @@ For clients not written in Python. All routes are under `/api/v1`; every request
 | `POST /operator/change-pin` | `change_pin` | `phone`, `current_pin`, `new_pin` | 200 `{ ok }` |
 | `POST /blocks/request` | `request_block` | `request_id` (UUID), `requested_size`, `master_range` | 201 `{ block_id, range_start, range_end, size, … }` |
 | `POST /blocks/promote` | `promote_block` | `nonce` (UUID), `old_block_id`, `new_block_id` | 200 `{ outcome: "SATISFIED", … }` |
-| `POST /reports` | `report` | `report_id` (UUID), `finished_at`, `modules` (1–500 × `{ qr, mac, passed, note?, batch_id }`) + `X-Operator-Session` | 200 `{ report_id, results: [ { qr, mac, outcome, reason? } ], on_hold, hold_reason }` |
+| `POST /reports` | `report` | `report_id` (UUID), `finished_at`, `modules` (1–500 × `{ qr, mac, passed, note?, batch_id, repeated_qr? }`) + `X-Operator-Session` | 200 `{ report_id, results: [ { qr, mac, outcome, reason?, original? } ], on_hold, hold_reason }`; `outcome` is `accepted`, `reprogrammed`, `set_aside` or `rejected`; `original` `{ mac, station, first_reported_at, batch_id, state }` only with reason `qr_already_used` |
 | `POST /station/hold/clear` | `clear_hold` | `phone`, `pin` | 200 `{ cleared, cleared_by?, cleared_at? }` |
 | `POST /operator/logout` | `logout` | `{}` + `X-Operator-Session` | 200 `{ clock_out_at, session_duration_s }` |
 
@@ -534,7 +947,7 @@ How the SDK maps an answer (`type` slug, the part after the last `/`):
 
 - The two checks per tray (`verify` at the golden and read-back stages) and `commit_batch` are replaced by **one `report()` once a tray is fully finished**. The box no longer knows the station's process steps: no stage results, no dispositions, no `Gate`.
 - `Module(qr, mac, passed, note)` replaces `VerifyEntry`, `BatchModule` and `ModuleEvent`.
-- A QR reported again with a different address is **reprogrammed**, not refused.
+- A QR reported again with a different address is **reprogrammed**, not refused. (8.0: only when the module says `repeated_qr="reprogrammed"`; see 10.)
 - The box accepts addresses from the station's reserve block before `promote_block()`, so a station can switch at once when the box is unreachable.
 - Holds are cleared at the station with `clear_hold(phone, pin)`, by a supervisor; a supervisor can also put a station on hold from the box console.
 - `operator_login`, `operator_change_pin`, `operator_logout` are now `login`, `change_pin(current_pin, new_pin)`, `logout`. The change ticket is gone. `operator_heartbeat` is gone: each report counts as activity.
@@ -550,4 +963,32 @@ How the SDK maps an answer (`type` slug, the part after the last `/`):
 - The box records each module's batch ID and week (WWYY) from its first report, and shows both on its trace screens and reports.
 - **Upgrade the box and every station together.** A 7.0 box refuses a report without batch IDs (an older station gets `Refused("bad_request", "400 invalid-request: modules.0.batch_id: batch_id is required")`); an older box refuses a report that carries them. Stop the line, let the stations finish reporting, upgrade the box, install the 7.0 station app on every station, start the line.
 - Nothing else changed: the other calls, results and errors are as in 6.1.
+
+---
+
+## 10. Appendix: What changed in 8.0
+
+One change of behaviour and one change of type. Everything else (login, PINs, blocks, promote, holds, logout, the other errors) is as in 7.0.
+
+**What the box does differently.**
+
+- **A repeated QR is no longer a re-program by default.** In 7.x, a QR already in use on another address was taken as the same module programmed again: the new address replaced the old one, silently. In 8.0 the box does that only when the module says `repeated_qr="reprogrammed"`. Sent with nothing said, the new module is kept aside (not counted in any batch or as production, the original untouched) and refused with `"qr_already_used"`. No hold. Section 4.12 has every case.
+- **A re-programmed module takes the batch ID and week of the report that carries it.** In 7.x it copied them from the record it replaced. The old record keeps its own.
+- A re-test (same QR, same address) is unchanged, and needs no `repeated_qr`.
+
+**What changes in the SDK.**
+
+- `Module` gains `repeated_qr`, last, by name: `None` (default), `"reprogrammed"` or `"supplier_duplicate"`. Any other value raises `ValueError` before anything is sent.
+- `ReportResult` gains `set_aside`: modules recorded as kept aside. Every module sent is now in exactly one of **four** lists: `accepted`, `reprogrammed`, `set_aside`, `rejected`.
+- `ReportResult.rejected` is a list of `Rejected(module, reason, original)`, no longer of `(module, reason)` pairs. New reason `"qr_already_used"`; `original` is an `OriginalRecord(mac, station, first_reported_at, batch_id, state)` for that reason and `None` otherwise. `Rejected` and `OriginalRecord` are importable from `unisemble_client`.
+- On the wire: each module may carry `repeated_qr`; a result's `outcome` may be `set_aside`; a `qr_already_used` result carries `original` (4.12).
+
+**Moving a 7.x application to 8.0.**
+
+1. Install `unisemble_client-8.0.0-py3-none-any.whl`.
+2. Change every loop over `result.rejected`. `for m, reason in result.rejected:` now fails; write `for r in result.rejected:` and use `r.module`, `r.reason`, `r.original`.
+3. Handle `result.set_aside`: keep those modules apart; do not count them as good or as failed. Code that assumed a module not in `accepted` or `reprogrammed` was rejected must look at `set_aside` first.
+4. Handle `"qr_already_used"`: no hold; show the supervisor `r.original` and ask "the same module programmed again, or a supplier duplicate?". For "the same module", send the same module again with `repeated_qr="reprogrammed"`; for "a supplier duplicate", send nothing more.
+5. Wherever the application knows it is programming a module again (its own records show the QR at this station and the operator confirms), set `repeated_qr="reprogrammed"`. Where it knows it is a second module with a used label, set `repeated_qr="supplier_duplicate"`.
+6. **Upgrade the box and every station together**, as for 7.0. A 7.x station on an 8.0 box would read `set_aside` as rejected and could not say `repeated_qr`. Stop the line, let the stations finish reporting, upgrade the box, install the 8.0 station application on every station, start the line. The box keeps its existing module records through the upgrade.
 

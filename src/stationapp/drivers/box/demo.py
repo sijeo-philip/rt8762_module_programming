@@ -1,10 +1,10 @@
 """In-memory demo box behind the SDK's FakeTransport - TESTING ONLY.
 
-Adapted from unisem-station-src/reference/demo_server.py (SDK 7.0.0).
+Adapted from unisem-station-src/reference/demo_server.py (SDK 8.0.0).
 It answers the station calls closely enough to run the station without
 a box: login and PIN change, blocks and promote, reports (duplicates,
-re-programming, holds, the batch ID every module must carry) and a
-supervisor clearing a hold. Like the box,
+repeated QRs with repeated_qr, holds, the batch ID every module must
+carry) and a supervisor clearing a hold. Like the box,
 it keeps one current and one reserve block per station, whatever the
 master range; unlike the reference, it serves two master ranges.
 
@@ -13,6 +13,7 @@ Never used on a production station: SIMULATION_MODE or AUTH_MODE=test.
 
 from __future__ import annotations
 
+import datetime as _dt
 import uuid
 
 from unisemble_client import InvalidBatchIdError, int_to_mac, mac_to_int, normalize_batch_id
@@ -142,7 +143,7 @@ class DemoBox:
             return (200, stored[1]) if stored[0] == key else _problem(409, "idempotency-conflict", "report_id reused")
         if self.session is None or h.get("X-Operator-Session") != self.session:
             return _problem(401, "operator-session-expired", "No operator is logged in, or the session has ended.")
-        for i, m in enumerate(b["modules"]):  # like the 7.0 box: a valid batch ID, as sent
+        for i, m in enumerate(b["modules"]):  # like the 8.0 box: a valid batch ID, as sent
             value = m.get("batch_id")
             if value is None or value == "":
                 return _problem(400, "invalid-request", f"modules.{i}.batch_id: batch_id is required")
@@ -159,25 +160,59 @@ class DemoBox:
         return 200, answer
 
     def _record(self, m: dict) -> dict:
-        mac, qr = mac_to_int(m["mac"]), m["qr"]
+        """The 8.0 box's decision table for one module (guide 4.12)."""
+        mac, qr, flag = mac_to_int(m["mac"]), m["qr"], m.get("repeated_qr")
         if self._owner(mac) is None:
             self._hold(mac, f"Address {m['mac']} was never given to this station.")
             return {"outcome": "rejected", "reason": "not_this_station"}
         have = self.modules.get(mac)
         if have is not None and have["qr"] != qr:
+            have["state"] = "quarantined" if have["state"] != "unused" else "unused"
             self._hold(mac, f"Address {m['mac']} is already on module {have['qr']}.")
             return {"outcome": "rejected", "reason": "duplicate"}
         state = "confirmed" if m["passed"] else "quarantined"
-        if have is not None:
+        live_mac = next((k for k, x in self.modules.items() if x["qr"] == qr and x["state"] != "unused"), None)
+        live = self.modules.get(live_mac) if live_mac is not None else None
+        if have is not None and have["state"] != "unused":          # a re-test
             have.update(passed=m["passed"], state=state)
+            return {"outcome": "reprogrammed" if flag == "reprogrammed" else "accepted"}
+        if have is not None:                                         # unused: set aside, or replaced
+            if not have.get("set_aside"):
+                return {"outcome": {None: "accepted", "reprogrammed": "reprogrammed"}.get(flag, "set_aside")}
+            if flag == "reprogrammed":                               # revive the set-aside module
+                if live is not None:
+                    live["state"] = "unused"
+                have.update(passed=m["passed"], state=state, set_aside=False, batch_id=m["batch_id"])
+                return {"outcome": "reprogrammed" if live is not None else "accepted"}
+            if flag == "supplier_duplicate" or live is None:
+                return {"outcome": "set_aside"}
+            return self._qr_already_used(live_mac, live)
+        new = {"qr": qr, "passed": m["passed"], "state": state, "batch_id": m["batch_id"],
+               "first_reported_at": _dt.datetime.now().astimezone().isoformat(timespec="seconds")}
+        if live is None and flag != "supplier_duplicate":
+            self.modules[mac] = new
             return {"outcome": "accepted"}
-        old = next((x for x in self.modules.values() if x["qr"] == qr and x["state"] != "unused"), None)
-        if old is not None:
-            old["state"] = "unused"
-        # A module keeps the batch ID of its first report; a re-programmed one keeps the old record's.
-        batch = old.get("batch_id") if old is not None else m["batch_id"]
-        self.modules[mac] = {"qr": qr, "passed": m["passed"], "state": state, "batch_id": batch}
-        return {"outcome": "reprogrammed" if old is not None else "accepted"}
+        if live is not None and flag == "reprogrammed":
+            live["state"] = "unused"                                 # the new record takes this report's batch
+            self.modules[mac] = new
+            return {"outcome": "reprogrammed"}
+        self.modules[mac] = {**new, "state": "unused", "set_aside": True}   # kept aside, counted in no batch
+        if flag == "supplier_duplicate":
+            return {"outcome": "set_aside"}
+        return self._qr_already_used(live_mac, live)
+
+    @staticmethod
+    def _qr_already_used(live_mac: int, live: dict) -> dict:
+        return {"outcome": "rejected", "reason": "qr_already_used", "original": {
+            "mac": int_to_mac(live_mac), "station": live.get("station", "DEMO"), "first_reported_at": live.get("first_reported_at"),
+            "batch_id": live.get("batch_id"), "state": live["state"]}}
+
+    def add_module_from_other_station(self, qr: str, mac: str, *, batch_id: str = "OTHER-01", station: str = "STN-OTHER") -> None:
+        """Demo control: another station already reported a module with this QR."""
+        self.modules[mac_to_int(mac)] = {
+            "qr": qr, "passed": True, "state": "confirmed", "batch_id": batch_id, "station": station,
+            "first_reported_at": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
 
     def _clear_hold(self, h, b, q):
         p = self.people.get(b.get("phone"))

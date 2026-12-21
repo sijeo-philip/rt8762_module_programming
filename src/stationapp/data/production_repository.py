@@ -268,19 +268,23 @@ class SqlProductionStore:
                 if row.slot_number is not None and row.conflict_detail and row.conflict_detail.startswith(REWORK_PREFIX)
             }
 
-    def bind_module_qr(self, batch: Batch, events: Iterable[ManufacturingEvent], *, module_qr: str, slot_number: int, server_status: str, rework_of: str | None = None) -> None:
+    def bind_module_qr(self, batch: Batch, events: Iterable[ManufacturingEvent], *, module_qr: str, slot_number: int, server_status: str, rework_of: str | None = None, keep_registry: bool = False) -> None:
         """Persist a QR binding and its registry entry in one transaction.
 
         The registry primary key makes a second binding of the same QR
         fail the whole transaction, unless a supervisor approved it as a
         re-worked module (rework_of: where it was bound before).
+        keep_registry: a supplier duplicate set aside by a Supervisor; the
+        QR's registry entry stays the original module's.
         """
         from stationapp.data.sync_repository import QrRegistryRepository
 
         with UnitOfWork(self._session_factory) as uow:
             registry = QrRegistryRepository(uow.session)
             existing = registry.get(module_qr)
-            if existing is not None and existing.batch_id == batch.batch_id:
+            if keep_registry:
+                pass
+            elif existing is not None and existing.batch_id == batch.batch_id:
                 # Bound in this tray before a restart: scanned again.
                 existing.slot_number, existing.bound_at = slot_number, utc_now()
             elif rework_of:

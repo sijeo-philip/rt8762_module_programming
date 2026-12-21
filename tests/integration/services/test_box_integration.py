@@ -1,9 +1,10 @@
-"""Station <-> box (SDK 7.0) against the in-memory demo box.
+"""Station <-> box (SDK 8.0) against the in-memory demo box.
 
 Follows docs/box_integration.md and the SDK's STATION-APP-REQUIREMENTS
 (R4-R17): blocks and promotes, temporary Stock MACs, one report per
 finished tray, the box going away, sessions ending, holds, a QR scanned
-again.
+again and the SDK 8.0 repeated_qr (user / manufacturer defect,
+reprogramming session, a QR the box already has from another station).
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from stationapp.services.access import StationAccessService
 from stationapp.services.batch_codes import BatchCodeService
 from stationapp.services.box_auth import BoxAuthenticationService
 from stationapp.services.box_blocks import BoxBlockService
-from stationapp.services.box_reporting import BoxReportService
+from stationapp.services.box_reporting import REPROGRAMMED, SUPPLIER_DUPLICATE, BoxReportService, RepeatedQrDecisionError
 from stationapp.services.production import ProductionController, ProductionError, SlotPort
 from stationapp.services.simulation import SimulatedFunctionalTester, SimulatedGoldenRig, SimulatedProgrammer
 
@@ -118,11 +119,11 @@ def run_tray(controller: ProductionController, mode: ProgrammingMode, slots: tup
     return batch
 
 
-def login_operator(station, *, threshold: int = 1000, series: str = "TST01") -> None:
+def login_operator(station, *, threshold: int = 1000, series: str = "TST01", reprogramming: bool = False) -> None:
     access = station["access"]
     access.login(*SUPERVISOR)
     if access.session is None:
-        access.start_session(access.current_configuration(), batch_code_threshold=threshold)
+        access.start_session(access.current_configuration(), batch_code_threshold=threshold, reprogramming=reprogramming)
     access.logout_current()
     access.login(*OPERATOR)
     if not station["batch_codes"].current().ready:
@@ -365,7 +366,8 @@ def test_stock_only_reports_stock_mac_and_failed_modules(station):
     station["reports"].report("TEST")
 
     box = station["box"]
-    assert box.modules[batch.slots[1].stock_mac.value] == {"qr": "SQR01", "passed": True, "state": "confirmed", "batch_id": "TST01"}
+    recorded = box.modules[batch.slots[1].stock_mac.value]
+    assert {k: recorded[k] for k in ("qr", "passed", "state", "batch_id")} == {"qr": "SQR01", "passed": True, "state": "confirmed", "batch_id": "TST01"}
     # A module that had a box address programmed but failed is reported too (R11).
     assert box.modules[batch.slots[2].stock_mac.value]["passed"] is False
 
@@ -562,9 +564,12 @@ def test_qr_scanned_again_holds_the_station_until_a_supervisor_clears_it(station
     assert restarted.hold().reused_qrs
 
     with pytest.raises(AuthorizationError):
-        reports.clear_hold(*OPERATOR)
+        reports.clear_hold(*OPERATOR, decisions={"RW01": REPROGRAMMED})
     assert reports.scanning_stopped()
-    reports.clear_hold(*ADMIN)                                  # Admin: same as a Supervisor
+    with pytest.raises(RepeatedQrDecisionError):
+        reports.clear_hold(*ADMIN)                              # no user / manufacturer defect chosen
+    assert reports.hold().on_hold
+    reports.clear_hold(*ADMIN, decisions={"RW01": REPROGRAMMED})   # Admin: same as a Supervisor; user defect
     assert not reports.hold().on_hold
 
     # Scanned again after the clear: bound as a re-worked module.
@@ -728,7 +733,7 @@ def test_reworked_module_scanned_before_a_restart_needs_no_new_hold(station):
     batch = start_tray(controller, ProgrammingMode.STOCK_ONLY, (1, 2))
     with pytest.raises(ProductionError, match="STATION ON HOLD"):
         controller.scan_qr("RR01")
-    reports.clear_hold(*SUPERVISOR)
+    reports.clear_hold(*SUPERVISOR, decisions={"RR01": REPROGRAMMED})
     controller.scan_qr("RR01")                       # approved once, used here
 
     controller.restart_batch()
@@ -1006,7 +1011,7 @@ def test_qr_scanned_again_names_the_earlier_module_and_how_many_modules_back(sta
     assert f"batch {first.batch_id}, slot 1" in previous
     assert f"MAC {first.slots[1].stock_mac.compact}" in previous and "Batch Code TST01" in previous
 
-    reports.clear_hold(*ADMIN)
+    reports.clear_hold(*ADMIN, decisions={"RW01": REPROGRAMMED})
     controller.scan_qr("RW01")                                  # the tray completes
     controller.advance()
     assert batch.state is BatchState.UPLOAD_PENDING
@@ -1048,3 +1053,125 @@ def test_duplicate_mac_rejected_by_the_box_is_traced_to_the_earlier_module(stati
     assert rejected.trace.startswith("QR DUP01 (2 modules back on this station)")
     assert f"tray {first.batch_id}, slot 1" in rejected.trace
     assert "Earlier module with this address: QR DUP01" in rejected.words
+
+
+# ---------------------------------------------------------------------------
+# Repeated QR (SDK 8.0 repeated_qr, guide 4.12)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+def test_manufacturer_defect_sets_the_module_aside_as_a_supplier_duplicate(station):
+    station["blocks"].ensure(MacPurpose.STOCK_RF_TEST)
+    login_operator(station)
+    reports, box, factory = station["reports"], station["box"], station["factory"]
+    controller = controller_for(station, qr_reuse=reports)
+
+    first = run_tray(controller, ProgrammingMode.STOCK_ONLY, (1,), "SD")
+    original_mac = first.slots[1].stock_mac
+    assert reports.report("TEST").success
+
+    # A second module printed with the same label reaches the jig.
+    batch = start_tray(controller, ProgrammingMode.STOCK_ONLY, (1, 2))
+    with pytest.raises(ProductionError, match="STATION ON HOLD"):
+        controller.scan_qr("SD01")
+    reports.clear_hold(*SUPERVISOR, decisions={"SD01": SUPPLIER_DUPLICATE})
+    assert not reports.hold().on_hold
+
+    assert controller.scan_qr("SD01") == 1
+    assert batch.slots[1].is_held and "Supplier duplicate" in batch.slots[1].hold_reason
+    assert "set it aside" in controller.snapshot().last_error
+    controller.scan_qr("NEW02")
+    controller.advance()
+    assert batch.state is BatchState.UPLOAD_PENDING
+    controller.release_batch()
+    assert batch.disposition_for(1).value == "HOLD"
+    assert station["batch_codes"].current().passed == 2          # SD01 of the first tray + NEW02; not the duplicate
+    assert reports.reuse_decision("SD01") is None                # approval used up with the commit
+
+    with factory() as session:
+        payload = session.scalars(select(OutboxModel).order_by(OutboxModel.id.desc())).first().payload
+        assert {slot["slot_number"]: slot["repeated_qr"] for slot in payload["slots"] if slot["module_qr"]} == {1: SUPPLIER_DUPLICATE, 2: None}
+        assert session.get(ModuleQrRegistryModel, "SD01").batch_id == first.batch_id    # still the original's
+
+    assert reports.report("TEST").success
+    kept = box.modules[batch.slots[1].stock_mac.value]
+    assert kept["set_aside"] and kept["state"] == "unused"       # the box: kept aside
+    assert box.modules[original_mac.value]["state"] == "confirmed"   # the original is untouched
+    assert not reports.hold().on_hold
+
+
+@pytest.mark.integration
+def test_reprogramming_session_reports_every_module_as_reprogrammed_without_a_hold(station):
+    station["blocks"].ensure(MacPurpose.STOCK_RF_TEST)
+    login_operator(station)
+    reports, box, access = station["reports"], station["box"], station["access"]
+    controller = controller_for(station, qr_reuse=reports)
+    first = run_tray(controller, ProgrammingMode.STOCK_ONLY, (1, 2), "RP")
+    assert reports.report("TEST").success
+
+    # Close the normal session; the next one is a reprogramming session.
+    access.login(*SUPERVISOR)
+    access.close_session("shift end")
+    login_operator(station, series="CLIENTB01", reprogramming=True)
+    assert access.reprogramming
+    controller = controller_for(station, qr_reuse=reports)
+
+    batch = start_tray(controller, ProgrammingMode.STOCK_ONLY, (1, 2, 3))
+    controller.scan_qr("RP01")                                   # already bound here: no hold
+    controller.scan_qr("RP02")
+    controller.scan_qr("RP03-NEW")                               # never seen: the box accepts it
+    controller.advance()
+    controller.release_batch()
+    assert not reports.hold().on_hold
+
+    from stationapp.services.box_reporting import modules_of
+    with station["factory"]() as session:
+        payload = session.scalars(select(OutboxModel).order_by(OutboxModel.id.desc())).first().payload
+    assert [module.repeated_qr for _slot, module in modules_of(payload)] == [REPROGRAMMED] * 3
+
+    assert reports.report("TEST").success
+    for slot in (1, 2):
+        assert box.modules[first.slots[slot].stock_mac.value]["state"] == "unused"        # old address replaced
+        new = box.modules[batch.slots[slot].stock_mac.value]
+        assert new["state"] == "confirmed" and new["batch_id"] == "CLIENTB01"
+    assert box.modules[batch.slots[3].stock_mac.value]["qr"] == "RP03-NEW"
+    assert not reports.hold().on_hold
+
+
+@pytest.mark.integration
+def test_qr_already_used_at_another_station_waits_for_the_supervisor_without_stopping_the_line(station):
+    station["blocks"].ensure(MacPurpose.STOCK_RF_TEST)
+    login_operator(station)
+    reports, box = station["reports"], station["box"]
+    controller = controller_for(station, qr_reuse=reports)
+    box.add_module_from_other_station("EX01", "0B0000000001", batch_id="S04-01", station="STN-04")
+    box.add_module_from_other_station("EX02", "0B0000000002", batch_id="S04-01", station="STN-04")
+
+    batch = run_tray(controller, ProgrammingMode.STOCK_ONLY, (1, 2), "EX")
+    run = reports.report("TEST")
+    assert run.success
+    hold = reports.hold()
+    # R14: no line stop, but a decision is pending.
+    assert not hold.on_hold and hold.decision_pending and hold.needs_supervisor
+    assert hold.title == "QR already used on another module - Supervisor decision needed"
+    assert not reports.scanning_stopped()
+    assert {item.qr for item in hold.qr_used_elsewhere} == {"EX01", "EX02"}
+    assert "station STN-04" in hold.qr_used_elsewhere[0].original and "Batch Code S04-01" in hold.qr_used_elsewhere[0].original
+    restarted = BoxReportService(session_factory=station["factory"], station_id=STATION, gateway=station["gateway"])
+    assert restarted.hold().qr_used_elsewhere                      # survives a restart
+
+    keys = {item.qr: item.key for item in hold.qr_used_elsewhere}
+    with pytest.raises(RepeatedQrDecisionError):
+        reports.clear_hold(*SUPERVISOR, decisions={keys["EX01"]: REPROGRAMMED})     # EX02 not decided
+    # EX01: user defect (the same module programmed again); EX02: manufacturer defect.
+    reports.clear_hold(*SUPERVISOR, decisions={keys["EX01"]: REPROGRAMMED, keys["EX02"]: SUPPLIER_DUPLICATE})
+    assert not reports.hold().needs_supervisor
+
+    assert reports.report("TEST").success                         # EX01 sent again, re-programmed
+    assert box.modules[0x0B0000000001]["state"] == "unused"
+    assert box.modules[batch.slots[1].stock_mac.value]["state"] == "confirmed"
+    assert box.modules[batch.slots[2].stock_mac.value]["set_aside"]          # EX02 stays kept aside
+    assert box.modules[0x0B0000000002]["state"] == "confirmed"
+    assert reports.report("TEST").detail == "Nothing waiting"     # nothing left to resend
+    assert not reports.hold().on_hold

@@ -1,11 +1,11 @@
 # UnisemBLE Box Integration
 
-How StationApp talks to the UnisemBLE box (the site's LAN server) through the vendor SDK `unisemble_client` 7.0.0 (for a 7.0 box; a 7.0 station does not work with an older box, nor an older station with a 7.0 box). This replaces the earlier StationApp-defined LAN contract (`docs/lan_server_api.md`), which no server implemented.
+How StationApp talks to the UnisemBLE box (the site's LAN server) through the vendor SDK `unisemble_client` 8.0.0 (for an 8.0 box; an 8.0 station does not work with an older box, nor an older station with an 8.0 box). This replaces the earlier StationApp-defined LAN contract (`docs/lan_server_api.md`), which no server implemented.
 
 Reference material from the vendor, kept with the wheel in `vendor/unisemble/`:
 
 - `DEVELOPER-GUIDE.md`: what each SDK call does and raises. Section numbers below ("guide 4.5") refer to it.
-- `STATION-APP-REQUIREMENTS.md`: rules R1–R17 that a production station keeps. The table at the end maps each one to StationApp code.
+- `STATION-APP-REQUIREMENTS.md`: rules R1–R18 that a production station keeps. The table at the end maps each one to StationApp code.
 
 ## What the box does, and what it does not
 
@@ -22,7 +22,7 @@ The box owns the site's MAC addresses. It gives this station **blocks** of them,
 ## Layout
 
 ```
-vendor/unisemble/                     the SDK wheel (pinned 7.0.0) and the vendor's docs
+vendor/unisemble/                     the SDK wheel (pinned 8.0.0) and the vendor's docs
 src/stationapp/drivers/box/
     gateway.py                        BoxGateway: the only module holding the SDK client
     demo.py                           in-memory demo box (SIMULATION_MODE, AUTH_MODE=test, tests)
@@ -34,13 +34,14 @@ src/stationapp/services/
     box_blocks.py                     current / reserve blocks, promotes
     box_reporting.py                  reports, hold state, background scheduler
     batch_codes.py                    the session's running Batch Code (batch_id)
+src/stationapp/data/reprogramming_repository.py   station_settings.reprogram_session
 src/stationapp/domain/batch_code.py   Batch Code rules: entry, +1, exact split
 src/stationapp/data/batch_code_repository.py   station_settings.batch_code
 alembic/versions/a6c3e9f2d815_box_blocks.py, c4e8a1d7b392_reworked_module_qr.py
 tests/integration/services/test_box_integration.py
 ```
 
-`unisemble-sdk-handover-7.0.0/unisem-station-src` is the vendor's **reference station app** and demo box. It is not the box's server code, and StationApp does not import it.
+`unisemble-sdk-handover-8.0.0/unisem-station-src` is the vendor's **reference station app** and demo box. It is not the box's server code, and StationApp does not import it.
 
 Install: `pip install --find-links vendor/unisemble -e .` (or `pip install -r requirements.txt`).
 
@@ -107,17 +108,33 @@ A committed batch is one tray. `ProductionController._finalise` writes the batch
 | `ClientBusy`, `BoxUnreachable`, `Refused` | Trays stay queued; retried every `BOX_REPORT_RETRY_SECONDS` |
 | `SessionExpired` / no one logged in | Trays stay queued; reported after the next login |
 | `rejected` (`duplicate`, `not_this_station`) | QR registry `CONFLICT`, event `QR_CONFLICT_REPORTED`, module listed on the hold screen |
+| `rejected` (`qr_already_used`, SDK 8.0) | The box has the QR on another MAC (usually a module from another station) and keeps the new module aside. Saved in `station_settings.qr_used_elsewhere_hold` with the original's details. The line does **not** stop (R14); the Supervisor chooses a reason (see Repeated QR codes) |
+| `set_aside` (SDK 8.0) | A module reported as `supplier_duplicate`: event `MODULE_SET_ASIDE`; never counted as good or failed |
 | `on_hold` | The blocking hold screen opens at once on the station (no Cancel, cannot be closed) until a Supervisor clears the hold |
 | `on_hold` | Saved in `station_settings.box_hold`; the READY check fails ("Station hold"), so no new tray starts until a Supervisor clears it with their phone and PIN |
-| `reprogrammed` | Recorded like `accepted`: the box retires the module's previous MAC |
+| `reprogrammed` | Recorded like `accepted`: the box retires the module's previous MAC; the module takes the Batch Code of this report |
 
 Re-sending a report the box may already have recorded is safe: the box answers `accepted`. The box does not look for gaps in the addresses reported: an address left unreported (a batch aborted before its QR scan, a module quarantined at startup) causes no hold.
 
-### A QR scanned again (same QR, new MAC)
+### Repeated QR codes (SDK 8.0 `repeated_qr`, guide 4.12)
 
-A QR already bound on this station, scanned in a later tray, means a re-worked module or a wrong label. `ProductionController.scan_qr` does not bind it: it puts the station on hold (`BoxReportService.hold_for_reused_qr`, saved in `station_settings.qr_reuse_hold`, audit `QR_REUSE_HOLD`) and every further scan is refused. The READY check fails, the session bar shows LINE STOPPED, and `ClearHoldDialog` lists the QR and where it was bound.
+Every reported module carries `repeated_qr`: `None` (normal), `"reprogrammed"` (the same module programmed again: the box keeps the QR with the new MAC and retires the old one) or `"supplier_duplicate"` (the supplier printed the same QR on a second module: the box records it and keeps it aside, answer `set_aside`). The flag is saved in the outbox record per slot (`repeated_qr`), so it survives a restart.
 
-A Supervisor or Admin clears it with their phone and PIN. The box verifies them through `clear_hold` (which also clears any box hold); this needs the box to be reachable. Clearing approves each held QR **once**: scanned again, it is bound to the new slot (`QrRegistryRepository.rebind`, event `MODULE_QR_BOUND` with `rework_of`), and the report carries the new MAC, which the box records as `reprogrammed`. `batch_slots.module_qr` is therefore no longer unique (migration `c4e8a1d7b392`); the QR registry still holds one row per QR, pointing at the latest binding. A QR scanned twice within one tray is still refused without a hold.
+**Reprogramming session.** When a Supervisor or Admin starts a production session (Station configuration → Session) they may tick **Reprogramming session**, which means the whole batch is being programmed again. The choice is confirmed, saved in `station_settings.reprogram_session` in the session's transaction and recorded in the `SESSION_STARTED` audit. For that session a QR already bound at this station does not stop the line: it is bound again at once, and **every** module of the session is reported with `repeated_qr="reprogrammed"`. A new session starts unticked.
+
+**Normal session: QR scanned again at this station.** `ProductionController.scan_qr` does not bind it: the station goes on hold (`BoxReportService.hold_for_reused_qr`, `station_settings.qr_reuse_hold`, audit `QR_REUSE_HOLD`) and every further scan is refused. The READY check fails, the session bar shows LINE STOPPED, and the hold screen (`ClearHoldDialog`) lists the QR, where it was bound, and a **Reason / defect** drop-down:
+
+| Supervisor's choice | `repeated_qr` | What happens |
+|---|---|---|
+| User defect - the same module programmed again | `reprogrammed` | After the hold is cleared the Operator scans the QR again; it is bound to the new slot (`QrRegistryRepository.rebind`, event `MODULE_QR_BOUND` with `rework_of`). The approval is used once. |
+| Manufacturer defect - supplier printed this QR twice | `supplier_duplicate` | Scanned again, the module is bound but put **on HOLD** (`Batch.set_aside_module`, event `MODULE_SET_ASIDE`) and the Operator is told to set it aside with the rejects. The QR registry keeps the original module. The approval lasts until the tray is committed, so a restarted tray applies it again. |
+
+A reason is required for every repeated QR before the hold can be cleared (`RepeatedQrDecisionError`); each choice is audited (`REPEATED_QR_DECIDED`). The Supervisor then types their phone and PIN; the box checks them through `clear_hold`, which needs the box to be reachable. `batch_slots.module_qr` is not unique (migration `c4e8a1d7b392`); the QR registry holds one row per QR. A QR scanned twice within one tray is still refused without a hold.
+
+**QR already used on another module (`qr_already_used`).** The box answers this for a module whose QR it already has on another MAC, usually one made at another station; it gives the original's MAC, station, first report time, batch ID and state, and keeps the new module aside. Following R14 the line does not stop: new trays may start. The hold screen opens once (it can be put off with **Later**), the session bar shows an amber **QR decision needed** button, and the Supervisor picks the same Reason / defect drop-down per module:
+
+- User defect: the module is sent again with `repeated_qr="reprogrammed"` in the next report (`station_settings.qr_resend`).
+- Manufacturer defect: nothing more is sent; event `MODULE_SET_ASIDE`; the module stays aside.
 
 ## Batch Codes (SDK 7.0 `batch_id`)
 
@@ -158,8 +175,9 @@ The master ranges and the block size (100–20000, default 5000) are not `.env` 
 | R8–R10 reserve, switch, owed promote | `box_block_repository`, `BoxBlockService` |
 | R11, R12 report every programmed module with its batch ID; keep unsent ones | `box_reporting.modules_of`, outbox; Batch Code given at commit |
 | R13 line does not wait | Background `BoxReportScheduler`; blocks topped up on the READY worker |
-| R14–R16 holds | `HoldState`, "Station hold" READY check, `ClearHoldDialog` |
-| R17 redraw, never resume | Guide 4.11 recovery; box-identity check. A database copied from another PC is not detected yet. |
+| R14 repeated QR | `repeated_qr` per slot in the outbox; reprogramming session; Reason / defect on the hold screen; `qr_already_used` decision without a line stop; `MODULE_SET_ASIDE` |
+| R15–R17 holds | `HoldState`, "Station hold" READY check, `ClearHoldDialog` |
+| R18 redraw, never resume | Guide 4.11 recovery; box-identity check. A database copied from another PC is not detected yet. |
 
 ## Decisions confirmed with the box vendor (2026-11-03)
 
@@ -169,5 +187,6 @@ The master ranges and the block size (100–20000, default 5000) are not `.env` 
 4. **Temporary Stock MACs** come from a fixed list on the station; repeats across trays and stations are acceptable.
 5. **Restart** (2026-11-03): a tray may be restarted at any step, QR scanning included; its MACs are reused until it is reported (see Restarting a tray).
 6. **Batch Codes** (SDK 7.0, 2026-11-05): every reported module carries its Batch Code (see Batch Codes).
+7. **Repeated QR codes** (SDK 8.0, 2026-12-21): a Supervisor may start a reprogramming session (every module `reprogrammed`); otherwise the Supervisor gives a reason per repeated QR on the hold screen: user defect → `reprogrammed`, manufacturer defect → `supplier_duplicate`, module on hold and set aside (see Repeated QR codes).
 
 Still to verify on the real box: a `promote_block` from a block of one master range to a block of another (used after a mode change), and R3, the power-cut test.

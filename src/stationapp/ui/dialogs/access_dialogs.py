@@ -10,6 +10,7 @@ from collections.abc import Callable
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -26,6 +27,7 @@ from PyQt6.QtWidgets import (
 
 from stationapp.domain.users import AccessError, AuthenticatedUser, PinChangeRequired
 from stationapp.services.access import StationAccessService, UserAdministrationService
+from stationapp.services.box_reporting import DEFECT_CHOICES
 
 
 class _CredentialDialog(QDialog):
@@ -202,27 +204,42 @@ class ClearHoldDialog(QDialog):
 
     blocking: opened by the station itself when the hold arrives; it has no
     Cancel and cannot be closed until the hold is cleared.
+
+    The box's qr_already_used answer alone does not stop the line (R14): the
+    screen then asks for the Supervisor's decision, and it can be put off
+    ("Later") while the line runs on.
     """
 
     def __init__(self, reports, parent: QWidget | None = None, *, blocking: bool = False) -> None:
         super().__init__(parent)
         self._reports = reports
-        self._blocking = blocking
         hold = reports.hold()
+        self._line_stopped = hold.on_hold
+        self._blocking = blocking and hold.on_hold
         self._bad = hold.bad_batch_ids
         self.setWindowTitle(hold.title)
         self.setModal(True)
         self.setMinimumWidth(720)
-        if blocking:
+        if self._blocking:
             self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
             self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
         layout = QVBoxLayout(self)
 
-        banner = QLabel(f"STATION ON HOLD - {hold.title.upper()}")
+        if hold.on_hold:
+            banner = QLabel(f"STATION ON HOLD - {hold.title.upper()}")
+            colour = "#b3261e"
+            note = "Operator: stop work and call the Supervisor. Nothing can continue until the hold is cleared."
+        else:
+            banner = QLabel(hold.title.upper())
+            colour = "#b45309"
+            note = (
+                "The line carries on. Operator: keep the modules listed below apart and call the Supervisor "
+                "to choose a reason for each."
+            )
         banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        banner.setStyleSheet("background: #b3261e; color: white; font-size: 20px; font-weight: 800; padding: 12px; border-radius: 4px;")
+        banner.setStyleSheet(f"background: {colour}; color: white; font-size: 20px; font-weight: 800; padding: 12px; border-radius: 4px;")
         layout.addWidget(banner)
-        operator_note = QLabel("Operator: stop work and call the Supervisor. Nothing can continue until the hold is cleared.")
+        operator_note = QLabel(note)
         operator_note.setWordWrap(True)
         operator_note.setStyleSheet("font-size: 14px; font-weight: 600;")
         layout.addWidget(operator_note)
@@ -231,20 +248,54 @@ class ClearHoldDialog(QDialog):
         reason.setWordWrap(True)
         layout.addWidget(reason)
 
+        # Repeated QRs (SDK 8.0 repeated_qr): the Supervisor says, per QR,
+        # whether it is a user defect or a manufacturer defect.
+        self._decision_boxes: dict[str, QComboBox] = {}
         if hold.reused_qrs:
-            layout.addWidget(QLabel("QR scanned again - this label is already on a module made at this station:"))
-            table = QTableWidget(len(hold.reused_qrs), 2)
-            table.setHorizontalHeaderLabels(["Module QR", "Already bound at"])
+            layout.addWidget(QLabel("<b>QR scanned again</b> - this label is already on a module made at this station:"))
+            table = QTableWidget(len(hold.reused_qrs), 3)
+            table.setHorizontalHeaderLabels(["Module QR", "Reason / defect", "Already bound at"])
             for row, item in enumerate(hold.reused_qrs):
-                for column, text in enumerate((item.qr, item.previous)):
-                    table.setItem(row, column, QTableWidgetItem(text))
+                table.setItem(row, 0, _read_only(item.qr))
+                table.setCellWidget(row, 1, self._decision_box(item.key))
+                table.setItem(row, 2, _read_only(item.previous))
+                table.item(row, 2).setToolTip(item.previous)
             table.resizeColumnsToContents()
-            table.setMaximumHeight(140)
+            table.horizontalHeader().setStretchLastSection(True)
+            table.setMaximumHeight(160)
             layout.addWidget(table)
+
+        if hold.qr_used_elsewhere:
+            layout.addWidget(QLabel(
+                "<b>QR already used on another module</b> - the box already has these QRs on another MAC "
+                "(usually a module made at another station) and has kept the new module aside:"
+            ))
+            table = QTableWidget(len(hold.qr_used_elsewhere), 5)
+            table.setHorizontalHeaderLabels(["Module QR", "Reason / defect", "This module", "Tray / slot", "Module holding the QR now"])
+            for row, item in enumerate(hold.qr_used_elsewhere):
+                table.setItem(row, 0, _read_only(item.qr))
+                table.setCellWidget(row, 1, self._decision_box(item.key))
+                for column, text in enumerate((f"MAC {item.mac}", f"{item.tray} / slot {item.slot}", item.original), start=2):
+                    table.setItem(row, column, _read_only(text))
+                    table.item(row, column).setToolTip(text)
+            table.resizeColumnsToContents()
+            table.horizontalHeader().setStretchLastSection(True)
+            table.setMaximumHeight(180)
+            layout.addWidget(table)
+
+        if self._decision_boxes:
+            if hold.reused_qrs:
+                user = "After the hold is cleared, scan the same QR again."
+                maker = "After the hold is cleared, scan its QR again so the tray can finish."
+            else:
+                user = "It is sent to the box again; nothing to scan."
+                maker = "Nothing more is sent to the box."
             advice = QLabel(
-                "Check the module. If it is a re-worked module, clear the hold and let the operator scan "
-                "the same QR again: it is then linked to the module's new MAC. If the label is wrong, "
-                "clear the hold, put the right label on the module and scan that one."
+                "Check each module and choose its reason:<br>"
+                "&bull; <b>User defect</b>: the same module was programmed again. It keeps this QR with its new MAC; "
+                f"the box replaces the old MAC. {user}<br>"
+                "&bull; <b>Manufacturer defect</b>: the supplier printed this QR on a second module. It is "
+                f"reported as a supplier duplicate: <b>set it aside</b> with the rejects. {maker}"
             )
             advice.setWordWrap(True)
             layout.addWidget(advice)
@@ -292,10 +343,15 @@ class ClearHoldDialog(QDialog):
             layout.addWidget(table)
             self.batch_table = table
 
-        layout.addWidget(QLabel(
-            "Supervisor: correct the Batch Codes, then type your own phone number and PIN to clear the hold."
-            if self._bad else "Supervisor: type your own phone number and PIN to clear the hold."
-        ))
+        if self._bad:
+            instruction = "Supervisor: correct the Batch Codes, then type your own phone number and PIN to clear the hold."
+        elif self._decision_boxes and not hold.on_hold:
+            instruction = "Supervisor: choose the reason for every QR above, then type your own phone number and PIN."
+        elif self._decision_boxes:
+            instruction = "Supervisor: choose the reason for every QR above, then type your own phone number and PIN to clear the hold."
+        else:
+            instruction = "Supervisor: type your own phone number and PIN to clear the hold."
+        layout.addWidget(QLabel(instruction))
         form = QFormLayout()
         self.phone_input = QLineEdit()
         self.pin_input = _pin_field()
@@ -309,12 +365,15 @@ class ClearHoldDialog(QDialog):
         self.error_label.setStyleSheet("color: #991b1b; font-weight: 600;")
         layout.addWidget(self.error_label)
 
-        if blocking:
+        if self._blocking:
             buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
         else:
             buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
             buttons.rejected.connect(self.reject)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Correct Batch Codes and clear hold" if self._bad else "Clear hold")
+            if not hold.on_hold:
+                buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Later")
+        ok_text = "Correct Batch Codes and clear hold" if self._bad else "Clear hold" if hold.on_hold else "Record decision"
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(ok_text)
         buttons.accepted.connect(self._submit)
         layout.addWidget(buttons)
         (self.batch_table if self._bad else self.phone_input).setFocus()
@@ -335,11 +394,22 @@ class ClearHoldDialog(QDialog):
             result[item.key] = cell.text() if cell is not None else ""
         return result
 
+    def _decision_box(self, key: str) -> QComboBox:
+        box = QComboBox()
+        box.addItem("- choose user / manufacturer defect -", None)
+        for value, words in DEFECT_CHOICES.items():
+            box.addItem(words, value)
+        self._decision_boxes[key] = box
+        return box
+
+    def decisions(self) -> dict[str, str]:
+        return {key: box.currentData() for key, box in self._decision_boxes.items() if box.currentData()}
+
     def _submit(self) -> None:
         pin = self.pin_input.text()
         self.pin_input.clear()
         try:
-            self._reports.clear_hold(self.phone_input.text(), pin, self.corrections())
+            self._reports.clear_hold(self.phone_input.text(), pin, self.corrections(), self.decisions())
         except (AccessError, ValueError) as exc:
             self.error_label.setText(str(exc))
             return
@@ -415,3 +485,9 @@ def ask_reason(parent: QWidget, title: str, prompt: str = "Reason (recorded in t
     if not ok or not text.strip():
         return None
     return text.strip()
+
+
+def _read_only(text: str) -> QTableWidgetItem:
+    cell = QTableWidgetItem(text)
+    cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
+    return cell

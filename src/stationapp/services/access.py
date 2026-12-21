@@ -29,6 +29,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from stationapp.data.batch_code_repository import save_batch_code
+from stationapp.data.reprogramming_repository import reprogramming_enabled, save_reprogramming
 from stationapp.data.unit_of_work import UnitOfWork
 from stationapp.data.user_repository import SessionRepository, UserRepository
 from stationapp.domain.audit import AuditRecord
@@ -448,6 +449,15 @@ class StationAccessService:
         return self._session
 
     @property
+    def reprogramming(self) -> bool:
+        """The open session was started as a reprogramming session."""
+        session = self._session
+        if session is None:
+            return False
+        with self._session_factory() as db:
+            return reprogramming_enabled(db, session.session_id)
+
+    @property
     def operator(self) -> AuthenticatedUser | None:
         """None once the login has lapsed; expire_if_idle() records it."""
         with self._lock:
@@ -595,12 +605,16 @@ class StationAccessService:
         """A tray has started and is not yet committed or aborted."""
         return bool(self._batch_active())
 
-    def start_session(self, confirmed: StationConfiguration, *, batch_code_threshold: int | None = None) -> ProductionSession:
+    def start_session(self, confirmed: StationConfiguration, *, batch_code_threshold: int | None = None, reprogramming: bool = False) -> ProductionSession:
         """Start production with the configuration the Supervisor reviewed.
 
         batch_code_threshold: passed modules per Batch Code for this
         session; saved with the session. The Operator then enters the
-        starting series (BatchCodeService)."""
+        starting series (BatchCodeService).
+        reprogramming: the whole session is modules programmed again (SDK
+        8.0): every module is reported with repeated_qr="reprogrammed" and
+        a QR already bound here does not stop the line. Fixed until the
+        session is closed."""
         supervisor = self.require_supervisor()
         if batch_code_threshold is not None:
             batch_code_threshold = validate_threshold(batch_code_threshold)
@@ -632,6 +646,8 @@ class StationAccessService:
                 if batch_code_threshold is not None:
                     save_batch_code(uow.session, BatchCodeState(session_id=session.session_id, threshold=batch_code_threshold), supervisor.user_id)
                     started["batch_code_threshold"] = batch_code_threshold
+                save_reprogramming(uow.session, session.session_id, reprogramming, supervisor.user_id)
+                started["reprogramming"] = bool(reprogramming)
                 uow.audit.append(self._audit(supervisor.user_id, session, "SESSION_STARTED", "Supervisor started production session", None, started))
                 uow.commit()
             self._session = session

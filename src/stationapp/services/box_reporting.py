@@ -54,7 +54,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy.orm import Session, sessionmaker
-from unisemble_client import InvalidBatchIdError, InvalidMacError, Module, errors, normalize_batch_id
+from unisemble_client import InvalidBatchIdError, Module, errors, normalize_batch_id
 
 from stationapp.data.models import OutboxModel, StationSettingModel
 from stationapp.data.reprogramming_repository import reprogramming_enabled
@@ -379,7 +379,9 @@ class BoxReportService:
                 self._hold_for_batch_ids(bad, str(exc))
                 return ReportRun(trigger, False, modules=len(pending.modules), detail=detail, held=True)
             return ReportRun(trigger, False, modules=len(pending.modules), detail=detail)
-        except (errors.UnisembleError, InvalidMacError) as exc:
+        except (errors.UnisembleError, ValueError) as exc:
+            # ValueError: InvalidMacError, or a repeated_qr the SDK does not
+            # know (SDK 8.0); nothing was sent and the trays stay queued.
             detail = describe_box_error(exc) if isinstance(exc, errors.UnisembleError) else str(exc)
             self._failed(trigger, pending, detail)
             return ReportRun(trigger, False, modules=len(pending.modules), detail=detail)
@@ -392,7 +394,7 @@ class BoxReportService:
             len(pending.modules), len(result.accepted), len(result.reprogrammed), len(result.set_aside), len(result.rejected), result.on_hold,
         )
         if used_elsewhere:
-            # No box hold: the station stops itself until a Supervisor decides.
+            # No box hold and no line stop (R14): open the decision screen.
             self._call_listeners(self._hold_listeners)
         if self._blocks is not None:
             self._blocks.top_up_in_use()
@@ -423,7 +425,7 @@ class BoxReportService:
 
     def _record(self, trigger: str, pending: _Pending, result) -> int:
         """Save the box's answer; returns how many modules came back as
-        "qr_already_used" (the station then holds itself)."""
+        "qr_already_used" (a Supervisor decision, the line runs on)."""
         used_elsewhere: list[QrUsedElsewhere] = []
         with UnitOfWork(self._session_factory) as uow:
             queue = ReportQueueRepository(uow.session)

@@ -1055,6 +1055,30 @@ def test_duplicate_mac_rejected_by_the_box_is_traced_to_the_earlier_module(stati
     assert "Earlier module with this address: QR DUP01" in rejected.words
 
 
+@pytest.mark.integration
+def test_address_never_given_to_this_station_is_rejected_and_holds_the_line(station):
+    import copy
+
+    station["blocks"].ensure(MacPurpose.STOCK_RF_TEST)
+    login_operator(station)
+    reports = station["reports"]
+    tray = run_tray(controller_for(station), ProgrammingMode.STOCK_ONLY, (1, 2), "FOR")
+    with station["factory"]() as session:
+        row = session.scalar(select(OutboxModel).where(OutboxModel.aggregate_id == tray.batch_id))
+        payload = copy.deepcopy(row.payload)
+        payload["slots"][1]["stock_mac"] = "0C:00:00:00:00:01"     # outside every block of this station
+        row.payload = payload
+        session.commit()
+
+    run = reports.report("TEST")
+    assert run.success and run.rejected == 1
+    hold = reports.hold()
+    assert hold.on_hold and hold.box_on_hold
+    assert [(item.qr, item.reason) for item in hold.rejected] == [("FOR02", "not_this_station")]
+    assert "never given to this station" in hold.rejected[0].words
+    assert reports.status().pending_modules == 0                    # recorded; not sent again
+
+
 # ---------------------------------------------------------------------------
 # Repeated QR (SDK 8.0 repeated_qr, guide 4.12)
 # ---------------------------------------------------------------------------
